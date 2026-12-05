@@ -26,6 +26,10 @@ MAX_NUM_SEQS="${MAX_NUM_SEQS:-4}"
 AV_THRESHOLDS="${AV_THRESHOLDS:-0.10,0.15,0.25,0.30}"
 AV_MAX_CAPS="${AV_MAX_CAPS:-9,9,7,7}"
 DFLASH_AUTO_K="${DFLASH_AUTO_K:-9,9,7,7}"
+DFLASH_CTX_GRAFT="${DFLASH_CTX_GRAFT:-}"
+DFLASH_CTX_GRAFT_SCALE="${DFLASH_CTX_GRAFT_SCALE:-1.0}"
+DFLASH_CTX_GRAFT_DTYPE="${DFLASH_CTX_GRAFT_DTYPE:-bf16}"
+DFLASH_CTX_GRAFT_KERNEL="${DFLASH_CTX_GRAFT_KERNEL:-fused}"
 ENABLE_THINK_NUDGE="${ENABLE_THINK_NUDGE:-0}"
 
 EXTRA_VLLM_ARGS=()
@@ -44,6 +48,17 @@ if [ -f "$SIDECAR_CKPT" ]; then
     -e PASS3_SIDECAR_PORT="$SIDECAR_PORT"
     -e PASS3_AUTO_BRAKE_THRESH="${PASS3_AUTO_BRAKE_THRESH:-2.0}"
     -e PASS3_AUTO_BRAKE_TOKENS="${PASS3_AUTO_BRAKE_TOKENS:-64}"
+  )
+fi
+
+GRAFT_ARGS=()
+if [ -n "$DFLASH_CTX_GRAFT" ] && [ -f "$DFLASH_CTX_GRAFT" ]; then
+  GRAFT_ARGS=(
+    -v "$DFLASH_CTX_GRAFT:/dflash_ctx_graft/ctx_graft.pt:ro"
+    -e E22_DFLASH_CTX_GRAFT=/dflash_ctx_graft/ctx_graft.pt
+    -e "E22_DFLASH_CTX_GRAFT_SCALE=${DFLASH_CTX_GRAFT_SCALE}"
+    -e "E22_DFLASH_CTX_GRAFT_DTYPE=${DFLASH_CTX_GRAFT_DTYPE}"
+    -e "E22_DFLASH_CTX_GRAFT_KERNEL=${DFLASH_CTX_GRAFT_KERNEL}"
   )
 fi
 
@@ -67,9 +82,11 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -v "$ROOT_DIR/kernels/spec_decode/acceptance_estimator.py:$SPEC_DIR/acceptance_estimator.py:ro" \
   -v "$ROOT_DIR/kernels/spec_decode/dflash/speculator.py:$SPEC_DIR/dflash/speculator.py:ro" \
   -v "$ROOT_DIR/kernels/spec_decode/dflash2/speculator.py:$SPEC_DIR/dflash2/speculator.py:ro" \
+  -v "$ROOT_DIR/kernels/spec_decode/dflash2/ctx_graft.py:$SPEC_DIR/dflash2/ctx_graft.py:ro" \
   -v "$ROOT_DIR/sidecar:/verifly_sidecar:ro" \
   -e PYTHONPATH=/verifly_sidecar:/opt/think-nudge \
   "${SIDECAR_ARGS[@]}" \
+  "${GRAFT_ARGS[@]}" \
   -e HF_HUB_OFFLINE=1 \
   -e THINK_NUDGE_START=245760 -e THINK_NUDGE_CAP=245760 \
   -e E22_MOE_TRIGGER=1 -e E22_MXFP8_PRELOAD=1 -e "E22_MXFP8_EXACT_TILES=${E22_MXFP8_EXACT_TILES:-1}" -e E22_SPLITK_MAX_T=32 \

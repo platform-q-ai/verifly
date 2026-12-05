@@ -243,6 +243,23 @@ class DFlash2Speculator(DFlashSpeculator):
             from vllm.model_executor.models.qwen3_dflash2 import e22_dflash_conv_norm
             from vllm.logger import init_logger
             init_logger(__name__).warning("E22_DFLASH_CONV_NORM: %d layers fused", e22_dflash_conv_norm(model))
+        ctx_graft_path = _e22_os.environ.get("E22_DFLASH_CTX_GRAFT", "").strip()
+        if ctx_graft_path and _e22_os.path.isfile(ctx_graft_path):
+            from vllm.v1.worker.gpu.spec_decode.dflash2.ctx_graft import attach_ctx_graft
+            from vllm.logger import init_logger
+            scale = float(_e22_os.environ.get("E22_DFLASH_CTX_GRAFT_SCALE", "1.0"))
+            graft = attach_ctx_graft(model, ctx_graft_path, scale=scale)
+            init_logger(__name__).warning(
+                "E22_DFLASH_CTX_GRAFT: loaded %s (params=%.2fM, in_mult=%d, d_bot=%d, dtype=%s, kernel=%s, tanh(alpha)=%.4f, scale=%.2f)",
+                ctx_graft_path,
+                sum(p.numel() for p in graft.parameters()) / 1e6,
+                7 if graft.use_all_4_layers else 4,
+                graft.d_bot,
+                graft.compute_dtype,
+                graft._resolve_kernel_mode(),
+                float(torch.tanh(graft.alpha).item()),
+                scale,
+            )
         return model
 
     _speculator_name = "DFlash2"
