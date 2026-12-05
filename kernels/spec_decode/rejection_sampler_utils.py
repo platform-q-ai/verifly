@@ -6,8 +6,9 @@ _FLY_CTRL_FALLBACK: dict[torch.device, torch.Tensor] = {}
 
 
 def _get_fly_ctrl_tensor(device: torch.device) -> torch.Tensor:
-    """Fetch the Pass-3 sidecar's fixed-address [5] int64 GPU FLy control tensor
-    (or a zero tensor if sidecar is not active). 100% CUDA-graph capture safe."""
+    """Fetch the Pass-3 sidecar's fixed-address [32] int64 GPU FLy control tensor
+    (2x 128B cache lines: [0..1] read-only window, [16..18] atomic stats; or zeros if
+    sidecar is not active). 100% CUDA-graph capture safe."""
     try:
         import pass3_fly_sidecar  # type: ignore[import-not-found]
 
@@ -15,7 +16,7 @@ def _get_fly_ctrl_tensor(device: torch.device) -> torch.Tensor:
     except Exception:
         t = _FLY_CTRL_FALLBACK.get(device)
         if t is None:
-            t = torch.zeros(5, dtype=torch.int64, device=device)
+            t = torch.zeros(32, dtype=torch.int64, device=device)
             _FLY_CTRL_FALLBACK[device] = t
         return t
 
@@ -262,10 +263,14 @@ def _compute_local_logits_stats_kernel(
     expanded_local_pos_ptr,
     # [max_num_reqs]
     temp_ptr,
+    # [num_logits, num_blocks * 3] (only used when COMPUTE_FLY_TOP3=True)
+    fly_local_top3_ptr,
+    fly_local_top3_stride,
     vocab_size,
     num_logits,
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
+    COMPUTE_FLY_TOP3: tl.constexpr = False,
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
 
@@ -300,6 +305,22 @@ def _compute_local_logits_stats_kernel(
             target_local_max_ptr + logit_idx * target_local_max_stride + block_idx,
             value,
         )
+        if COMPUTE_FLY_TOP3:
+            local_idx = tl.arange(0, BLOCK_SIZE)
+            t2 = tl.where(local_idx == idx, float("-inf"), target_logits)
+            m2, idx2 = tl.max(t2, axis=0, return_indices=True)
+            t3 = tl.where(
+                (local_idx == idx) | (local_idx == idx2), float("-inf"), target_logits
+            )
+            m3 = tl.max(t3, axis=0)
+            base3 = (
+                fly_local_top3_ptr
+                + logit_idx * fly_local_top3_stride
+                + block_idx * 3
+            )
+            tl.store(base3 + 0, value)
+            tl.store(base3 + 1, m2)
+            tl.store(base3 + 2, m3)
     else:
         # Get local target max and summed exponentials.
         target_logits = tl.load(
@@ -318,6 +339,23 @@ def _compute_local_logits_stats_kernel(
             + block_idx,
             target_sumexp,
         )
+        if COMPUTE_FLY_TOP3:
+            local_idx = tl.arange(0, BLOCK_SIZE)
+            m1, idx1 = tl.max(target_logits, axis=0, return_indices=True)
+            t2 = tl.where(local_idx == idx1, float("-inf"), target_logits)
+            m2, idx2 = tl.max(t2, axis=0, return_indices=True)
+            t3 = tl.where(
+                (local_idx == idx1) | (local_idx == idx2), float("-inf"), target_logits
+            )
+            m3 = tl.max(t3, axis=0)
+            base3 = (
+                fly_local_top3_ptr
+                + logit_idx * fly_local_top3_stride
+                + block_idx * 3
+            )
+            tl.store(base3 + 0, m1)
+            tl.store(base3 + 1, m2)
+            tl.store(base3 + 2, m3)
         if HAS_DRAFT_LOGITS:
             # Get local draft max and summed exponentials. draft_logits is
             # stored pre-temperature, so apply scale first.
@@ -346,6 +384,47 @@ def _compute_local_logits_stats_kernel(
                 + block_idx,
                 draft_sumexp,
             )
+
+
+@triton.jit
+def _compute_fly_entropy_from_top3_kernel(
+    fly_entropy_ptr,
+    fly_local_top3_ptr,
+    fly_local_top3_stride,
+    expanded_local_pos_ptr,
+    num_logits,
+    num_vals,
+    PADDED_NUM_VALS: tl.constexpr,
+):
+    """Reduce per-block top-3 logits into exact normalized top-3 FLy entropy."""
+    logit_idx = tl.program_id(0).to(tl.int64)
+    if _is_bonus_logit(expanded_local_pos_ptr, logit_idx, num_logits):
+        tl.store(fly_entropy_ptr + logit_idx, 0.0)
+        return
+    offs = tl.arange(0, PADDED_NUM_VALS)
+    vals = tl.load(
+        fly_local_top3_ptr + logit_idx * fly_local_top3_stride + offs,
+        mask=offs < num_vals,
+        other=float("-inf"),
+    )
+    g1, i1 = tl.max(vals, axis=0, return_indices=True)
+    vals2 = tl.where(offs == i1, float("-inf"), vals)
+    g2, i2 = tl.max(vals2, axis=0, return_indices=True)
+    vals3 = tl.where((offs == i1) | (offs == i2), float("-inf"), vals)
+    g3 = tl.max(vals3, axis=0)
+    e1 = 1.0
+    e2 = tl.where(g2 > float("-inf"), tl.exp(g2 - g1), 0.0)
+    e3 = tl.where(g3 > float("-inf"), tl.exp(g3 - g1), 0.0)
+    inv_s = 1.0 / (e1 + e2 + e3)
+    p1 = e1 * inv_s
+    p2 = e2 * inv_s
+    p3 = e3 * inv_s
+    h1 = tl.where(p1 > 0.0, p1 * tl.log(p1), 0.0)
+    h2 = tl.where(p2 > 0.0, p2 * tl.log(p2), 0.0)
+    h3 = tl.where(p3 > 0.0, p3 * tl.log(p3), 0.0)
+    # 1.0 / math.log(3.0) = 0.9102392266268373
+    ent = -(h1 + h2 + h3) * 0.9102392266268373
+    tl.store(fly_entropy_ptr + logit_idx, ent)
 
 
 @triton.jit
@@ -769,9 +848,9 @@ def _rejection_kernel(
                         if want_defer:
                             if verifying:
                                 pending_rejection = i
-                                tl.atomic_add(fly_ctrl_ptr + 3, 1)
+                                tl.atomic_add(fly_ctrl_ptr + 17, 1)
                             else:
-                                tl.atomic_add(fly_ctrl_ptr + 2, 1)
+                                tl.atomic_add(fly_ctrl_ptr + 16, 1)
                     tl.store(sampled_ptr + req_idx * sampled_stride + i, draft_sampled)
                 else:
                     verifying = accepted
@@ -1240,19 +1319,29 @@ def rejection_sample(
         # vocab size is larger than the draft's due to padding.
         vocab_size = min(vocab_size, draft_logits.size(-1))
 
-    fly_entropy = None
-    if fly_window_size > 0:
-        assert not use_block_verification
-        fly_entropy = compute_fly_entropy(
-            target_logits[:, :vocab_size], fly_entropy_top_k, from_logits=True
-        )
-
     # Compute the per-vocab-block logits stats, such as target argmax
-    # (for greedy requests), and target max + softmax exponential
-    # (for non-greedy requests).
+    # (for greedy requests), target max + softmax exponential (for non-greedy),
+    # and fused top-3 FLy entropy (avoiding a separate full-vocab fp32 copy + topk).
     VOCAB_BLOCK_SIZE = 8192
     vocab_num_blocks = triton.cdiv(vocab_size, VOCAB_BLOCK_SIZE)
     padded_vocab_num_blocks = triton.next_power_of_2(vocab_num_blocks)
+    use_fused_fly_top3 = (
+        fly_window_size > 0 and fly_entropy_top_k == 3 and vocab_size >= 3
+    )
+    fly_entropy = None
+    fly_local_top3 = None
+    if fly_window_size > 0:
+        assert not use_block_verification
+        if use_fused_fly_top3:
+            fly_local_top3 = target_logits.new_empty(
+                num_logits, vocab_num_blocks * 3, dtype=torch.float32
+            )
+            fly_entropy = target_logits.new_empty(num_logits, dtype=torch.float32)
+        else:
+            fly_entropy = compute_fly_entropy(
+                target_logits[:, :vocab_size], fly_entropy_top_k, from_logits=True
+            )
+
     target_local_argmax = target_logits.new_empty(
         num_logits, vocab_num_blocks, dtype=torch.int64
     )
@@ -1288,11 +1377,26 @@ def rejection_sample(
         expanded_idx_mapping,
         expanded_local_pos,
         temperature,
+        fly_local_top3 if use_fused_fly_top3 else target_local_max,
+        fly_local_top3.stride(0) if use_fused_fly_top3 else 0,
         vocab_size,
         num_logits,
         BLOCK_SIZE=VOCAB_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
+        COMPUTE_FLY_TOP3=use_fused_fly_top3,
     )
+    if use_fused_fly_top3:
+        num_top3_vals = vocab_num_blocks * 3
+        _compute_fly_entropy_from_top3_kernel[(num_logits,)](
+            fly_entropy,
+            fly_local_top3,
+            fly_local_top3.stride(0),
+            expanded_local_pos,
+            num_logits,
+            num_top3_vals,
+            PADDED_NUM_VALS=triton.next_power_of_2(num_top3_vals),
+            num_warps=1,
+        )
 
     # Precompute the running joint ratio and residual mass for block
     # verification.

@@ -171,9 +171,125 @@ _E22_FP8 = __import__("os").environ.get("E22_DENSE_FP8", "0")
 assert _E22_FP8 in ("0", "1", "2"), f"E22_DENSE_FP8 must be 0, 1 or 2, got {_E22_FP8!r}"
 _E22_FP8_FULL = _E22_FP8 == "2"  # 2: FP8 weights only (patch_fp8full.py)
 _E22_FP8 = _E22_FP8 in ("1", "2")
+_E22_FP8_SPLITK = __import__("os").environ.get("E22_FP8_SPLITK", "0")
+assert _E22_FP8_SPLITK in ("0", "1"), f"E22_FP8_SPLITK must be 0 or 1, got {_E22_FP8_SPLITK!r}"
+_E22_FP8_SPLITK = _E22_FP8_SPLITK == "1"
+_SM120_NUM_SMS = 170
 _E22_FP8_WEIGHTS: dict = {}
 _E22_FP8_MISSES = [0]
 _E22_FP8_SKIPPED = [0]
+
+
+@triton.jit
+def _e22_gemv_fp8_splitk_kernel(
+    X,
+    W,
+    Partial,
+    M,
+    N,
+    K,
+    SX,
+    SW,
+    SP_K,
+    SP_M,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    MP: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+):
+    """Wave-aligned deterministic FP32 Split-K Stage 1 for small-N starved FP8 GEMVs."""
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    cols = pid_n * BN + tl.arange(0, BN)
+    num_k_tiles = tl.cdiv(K, BK)
+    base_tiles = num_k_tiles // SPLIT_K
+    rem_tiles = num_k_tiles % SPLIT_K
+    k_tile_start = pid_k * base_tiles + tl.minimum(pid_k, rem_tiles)
+    k_tile_count = base_tiles + (pid_k < rem_tiles).to(tl.int32)
+    k_start = k_tile_start * BK
+    k_end = tl.minimum((k_tile_start + k_tile_count) * BK, K)
+
+    rows = tl.arange(0, MP)
+    acc = tl.zeros((MP, BN), tl.float32)
+    for k0 in range(k_start, k_end, BK):
+        ks = k0 + tl.arange(0, BK)
+        w = tl.load(
+            W + cols[None, :].to(tl.int64) * SW + ks[:, None],
+            (cols[None, :] < N) & (ks[:, None] < k_end),
+            other=0,
+        )
+        x = tl.load(
+            X + rows[:, None] * SX + ks[None, :],
+            (rows[:, None] < M) & (ks[None, :] < k_end),
+            other=0,
+        )
+        acc += tl.dot(x, w.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16))
+
+    p_base = Partial + pid_k.to(tl.int64) * SP_K
+    tl.store(
+        p_base + rows[:, None].to(tl.int64) * SP_M + cols[None, :],
+        acc,
+        (rows[:, None] < M) & (cols[None, :] < N),
+    )
+
+
+@triton.jit
+def _e22_splitk_reduce_kernel(
+    Partial,
+    S,
+    B,
+    Y,
+    N,
+    SP_K,
+    SP_M,
+    SY,
+    HAS_BIAS: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    RBN: tl.constexpr,
+    SOFTCAP: tl.constexpr = 0.0,
+    SC_INV: tl.constexpr = 0.0,
+):
+    """Deterministic fixed-order FP32 Split-K Stage 2 reduction + scale/bias/softcap."""
+    pid_n = tl.program_id(0)
+    row = tl.program_id(1).to(tl.int64)
+    cols = pid_n * RBN + tl.arange(0, RBN)
+    cm = cols < N
+    scale = tl.load(S + cols, cm, other=0.0)
+    if HAS_BIAS:
+        bias = tl.load(B + cols, cm, other=0.0).to(tl.float32)
+    sp_k = SP_K.to(tl.int64)
+    base = Partial + row * SP_M + cols
+    acc = tl.zeros((RBN,), tl.float32)
+    for s in tl.static_range(SPLIT_K):
+        acc += tl.load(base + s * sp_k, cm, other=0.0)
+    acc *= scale
+    if HAS_BIAS:
+        acc += bias
+    if SOFTCAP > 0.0:
+        sc = acc.to(Y.dtype.element_ty).to(tl.float32) * SC_INV
+        sc = _e22_libdevice.tanh(sc.to(Y.dtype.element_ty).to(tl.float32))
+        acc = sc.to(Y.dtype.element_ty).to(tl.float32) * SOFTCAP
+    tl.store(Y + row * SY + cols, acc.to(Y.dtype.element_ty), cm)
+
+
+def _e22_fp8_splitk_config(n: int, k: int) -> tuple[int, int, int, int, int] | None:
+    """Wave-aligned Split-K for small-N starved FP8 GEMVs (e.g. DFlash conv_proj N=576, K=2304).
+
+    BN=32, BK=256, SK=9 yields 162 CTAs (0.95 wave on 170 SMs, 1.41-1.54x faster at M=1..32).
+    """
+    if not _E22_FP8_SPLITK or n > 1024 or k < 1024:
+        return None
+    bn = 32
+    bk = 256 if k >= 2048 else 128
+    n_tiles = triton.cdiv(n, bn)
+    k_tiles = triton.cdiv(k, bk)
+    max_sk = min(k_tiles, 16, max(1, _SM120_NUM_SMS // max(n_tiles, 1)))
+    if max_sk < 2:
+        return None
+    divisors = [s for s in range(2, max_sk + 1) if k_tiles % s == 0]
+    sk = divisors[-1] if (divisors and n_tiles * divisors[-1] >= int(0.80 * n_tiles * max_sk)) else max_sk
+    stages = 2 if triton.cdiv(k_tiles, sk) <= 2 else 3
+    return bn, bk, sk, 4, stages
 
 
 def _e22_fp8_weight(weight: torch.Tensor):
@@ -270,6 +386,46 @@ def sm12x_bf16_gemv(
     if m and _E22_FP8:
         q = _e22_fp8_weight(weight)
         if q is not None:
+            sk_cfg = _e22_fp8_splitk_config(n, k)
+            if sk_cfg is not None:
+                bn, bk, split_k, warps, stages = sk_cfg
+                partial = torch.empty((split_k, m, n), device=x2.device, dtype=torch.float32)
+                _e22_gemv_fp8_splitk_kernel[(triton.cdiv(n, bn), split_k)](
+                    x2,
+                    q[0],
+                    partial,
+                    m,
+                    n,
+                    k,
+                    x2.stride(0),
+                    q[0].stride(0),
+                    m * n,
+                    n,
+                    BN=bn,
+                    BK=bk,
+                    MP=16 if m <= 16 else 32,
+                    SPLIT_K=split_k,
+                    num_warps=warps,
+                    num_stages=stages,
+                )
+                rbn = 64 if n <= 2304 else 128
+                _e22_splitk_reduce_kernel[(triton.cdiv(n, rbn), m)](
+                    partial,
+                    q[1],
+                    bias,
+                    out,
+                    n,
+                    m * n,
+                    n,
+                    out.stride(0),
+                    HAS_BIAS=bias is not None,
+                    SPLIT_K=split_k,
+                    RBN=rbn,
+                    SOFTCAP=float(softcap),
+                    SC_INV=float(_e22_np.float32(1.0) / _e22_np.float32(softcap)) if softcap else 0.0,
+                    num_warps=2 if rbn == 64 else 4,
+                )
+                return out.view(*lead, n)
             bn, bk, warps, stages = _e22_fp8_config(n, k, m)
             _e22_gemv_fp8_kernel[(triton.cdiv(n, bn),)](
                 x2,

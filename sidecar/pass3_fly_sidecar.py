@@ -30,32 +30,42 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 _PATCHED = False
 _STATE_LOCK = threading.Lock()
 _RISK_BUF: torch.Tensor | None = None
 _SCORER: "_Pass3Scorer | None" = None
-_FLY_CTRL: torch.Tensor | None = None  # [4] int64 on GPU
+_FLY_CTRL: torch.Tensor | None = None  # [32] int64 on GPU (2x 128B cache lines)
 _AUTO_BRAKE_CFG: torch.Tensor | None = None  # [2] fp32: [thresh, tokens] on GPU
+_AUTO_BRAKE_ENABLED = False
 _SERVER_STARTED = False
 _MAX_POS = 344_064
 _SCORE_PREFILL = os.environ.get("PASS3_SCORE_PREFILL", "0") == "1"
 
+# Cache-line separated indices inside _FLY_CTRL ([32] int64 = 256 bytes):
+#   Cache line 0 (byte 0..127, read-mostly): [0] strict_start, [1] strict_until
+#   Cache line 1 (byte 128..255, atomics):   [16] suppressed, [17] deferred, [18] auto_brake
+_FLY_CTRL_SIZE = 32
+_IDX_START = 0
+_IDX_UNTIL = 1
+_IDX_SUPPRESSED = 16
+_IDX_DEFERRED = 17
+_IDX_AUTO_BRAKE = 18
+
 
 def get_fly_ctrl_tensor(device: torch.device | None = None) -> torch.Tensor:
-    """Return the fixed-address [5] int64 GPU FLy control tensor (CUDA-graph safe):
-      [0] strict_start_pos   : start of strict window (inclusive)
-      [1] strict_until_pos   : end of strict window (exclusive); FLy OFF iff start <= pos < until
-      [2] strict_suppressed  : atomic count of FLy deferrals suppressed while strict
-      [3] fly_deferred       : atomic count of FLy deferrals allowed
-      [4] auto_brake_events  : atomic count of GPU auto-brake triggers
+    """Return the fixed-address [32] int64 GPU FLy control tensor (CUDA-graph safe).
+
+    Separates read-only window bounds ([0..1]) from atomic counters ([16..18])
+    onto distinct 128-byte cache lines to eliminate multi-stream false sharing.
     """
     global _FLY_CTRL
     if _FLY_CTRL is None:
         dev = device if device is not None else (
             torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
         )
-        _FLY_CTRL = torch.zeros(5, dtype=torch.int64, device=dev)
+        _FLY_CTRL = torch.zeros(_FLY_CTRL_SIZE, dtype=torch.int64, device=dev)
     return _FLY_CTRL
 
 
@@ -82,24 +92,43 @@ class _Pass3Scorer(nn.Module):
         super().__init__()
         blob = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         in_dim = int(blob["in_dim"])
-        self.head = _ResidualEnergyHead(in_dim=in_dim, hidden_dim=256)
-        self.head.load_state_dict(blob["head_state"])
-        tgt_mean = blob["tgt_mean"].float().view(1, -1)
-        tgt_inv_std = (1.0 / blob["tgt_std"].float().clamp_min(1e-8)).view(1, -1)
-        # BF16 weights on Tensor Cores for <15 us decode scoring (r > 0.999 vs FP32)
-        self.register_buffer("tgt_mean", tgt_mean.to(dtype=torch.bfloat16))
-        self.register_buffer("tgt_inv_std", tgt_inv_std.to(dtype=torch.bfloat16))
-        self.head.to(device=device, dtype=torch.bfloat16)
+        head = _ResidualEnergyHead(in_dim=in_dim, hidden_dim=256)
+        head.load_state_dict(blob["head_state"])
+
+        # Fold purely-multiplicative inv_std into Linear1 in FP32 and split W1 = [W1_b3, W1_fin]
+        # so B3 is projected immediately at Layer 17 Pass 3 (no stack.clone(), no torch.cat,
+        # no mul!). Keep (x - mean) BEFORE the BF16 matmul to prevent catastrophic cancellation
+        # on high-magnitude outlier channels (tgt_mean norm ~215, std down to 0.088).
+        lin1: nn.Linear = head.net[0]  # type: ignore[assignment]
+        w1 = lin1.weight.detach().float()
+        b1 = lin1.bias.detach().float()
+        tgt_mean = blob["tgt_mean"].to(device=w1.device, dtype=torch.float32).view(1, -1)
+        tgt_inv_std = (1.0 / blob["tgt_std"].to(device=w1.device, dtype=torch.float32).clamp_min(1e-8)).view(1, -1)
+        w1_eff = w1 * tgt_inv_std
+        half = in_dim // 2
+
+        self.register_buffer("mean_b3", tgt_mean[:, :half].to(dtype=torch.bfloat16).contiguous())
+        self.register_buffer("mean_fin", tgt_mean[:, half:].to(dtype=torch.bfloat16).contiguous())
+        self.register_buffer("w1_b3", w1_eff[:, :half].to(dtype=torch.bfloat16).contiguous())
+        self.register_buffer("w1_fin_t", w1_eff[:, half:].t().to(dtype=torch.bfloat16).contiguous())
+        self.register_buffer("b1", b1.to(dtype=torch.bfloat16).contiguous())
+        self.tail = nn.Sequential(*list(head.net.children())[1:]).to(device=device, dtype=torch.bfloat16)
         self.to(device=device)
         self.eval()
         for p in self.parameters():
             p.requires_grad_(False)
 
+    def score_b3(self, b3: torch.Tensor) -> torch.Tensor:
+        """Project centered B3 hidden state at Layer 17 Pass 3 (no clone/cat/mul)."""
+        return F.linear(b3.to(torch.bfloat16) - self.mean_b3, self.w1_b3, self.b1)
+
+    def finish(self, h_b3: torch.Tensor, fin: torch.Tensor) -> torch.Tensor:
+        """Fused addmm with centered Final hidden state + BF16 MLP tail."""
+        h1 = torch.addmm(h_b3, fin.to(torch.bfloat16) - self.mean_fin, self.w1_fin_t)
+        return torch.sigmoid(self.tail(h1).squeeze(-1).float())
+
     def forward(self, b3: torch.Tensor, fin: torch.Tensor) -> torch.Tensor:
-        # Pure GPU tensor ops -> 100% CUDA-graph capture safe!
-        cat = torch.cat([b3.to(torch.bfloat16), fin.to(torch.bfloat16)], dim=-1)
-        x = (cat - self.tgt_mean) * self.tgt_inv_std
-        return torch.sigmoid(self.head(x).float())
+        return self.finish(self.score_b3(b3), fin)
 
 
 def _start_http_sidecar(port: int) -> None:
@@ -138,13 +167,14 @@ def _start_http_sidecar(port: int) -> None:
                 c = ctrl.detach().cpu().tolist()
                 g = cfg.detach().cpu().tolist()
                 self._send_json(200, {
-                    "strict_start_pos": int(c[0]),
-                    "strict_until_pos": int(c[1]),
-                    "strict_suppressed_steps": int(c[2]),
-                    "fly_deferred_steps": int(c[3]),
-                    "auto_brake_events": int(c[4]),
+                    "strict_start_pos": int(c[_IDX_START]),
+                    "strict_until_pos": int(c[_IDX_UNTIL]),
+                    "strict_suppressed_steps": int(c[_IDX_SUPPRESSED]),
+                    "fly_deferred_steps": int(c[_IDX_DEFERRED]),
+                    "auto_brake_events": int(c[_IDX_AUTO_BRAKE]),
                     "auto_brake_thresh": round(float(g[0]), 4),
                     "auto_brake_tokens": int(g[1]),
+                    "auto_brake_in_graph": _AUTO_BRAKE_ENABLED,
                 })
                 return
             self._send_json(404, {"error": "not found"})
@@ -184,10 +214,10 @@ def _start_http_sidecar(port: int) -> None:
                 else:
                     self._send_json(400, {"error": "provide until_pos (int) or strict (bool)"})
                     return
-                ctrl[0] = start_pos
-                ctrl[1] = until_pos
+                ctrl[_IDX_START] = start_pos
+                ctrl[_IDX_UNTIL] = until_pos
                 if data.get("reset_counters", False):
-                    ctrl[2:5].zero_()
+                    ctrl[_IDX_SUPPRESSED : _IDX_AUTO_BRAKE + 1].zero_()
                 self._send_json(200, {
                     "ok": True,
                     "strict_start_pos": start_pos,
@@ -263,19 +293,21 @@ def install_pass3_hook() -> None:
     orig_init = loop_mod.Inkling2LoopModel.__init__
 
     def _patched_init(self: Any, config: Any, quant_config: Any, prefix: str) -> None:
-        global _RISK_BUF, _SCORER, _FLY_CTRL, _AUTO_BRAKE_CFG
+        global _RISK_BUF, _SCORER, _FLY_CTRL, _AUTO_BRAKE_CFG, _AUTO_BRAKE_ENABLED
         orig_init(self, config, quant_config, prefix)
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         _SCORER = _Pass3Scorer(ckpt_path, device=device)
         _RISK_BUF = torch.zeros(_MAX_POS, dtype=torch.float32, device=device)
         _FLY_CTRL = get_fly_ctrl_tensor(device)
+        _AUTO_BRAKE_ENABLED = auto_thresh <= 1.0
         _AUTO_BRAKE_CFG = torch.tensor(
             [auto_thresh, float(auto_tokens)], dtype=torch.float32, device=device
         )
         _start_http_sidecar(port)
         print(
             f"[pass3-fly-sidecar] Hooked Inkling2LoopModel (ckpt={ckpt_path}, "
-            f"bf16=True, auto_brake={auto_thresh}/{auto_tokens}tok)",
+            f"bf16_folded=True, auto_brake={auto_thresh}/{auto_tokens}tok, "
+            f"in_graph={_AUTO_BRAKE_ENABLED})",
             flush=True,
         )
 
@@ -313,7 +345,7 @@ def install_pass3_hook() -> None:
         self._e22_nocopy = False
 
         score_this_step = _SCORE_PREFILL or num_tokens <= 32
-        b3_state: torch.Tensor | None = None
+        h_b3: torch.Tensor | None = None
         last_core_layer = core.stop - 1
         last_pass_idx = num_passes - 1
 
@@ -391,31 +423,30 @@ def install_pass3_hook() -> None:
                 tau,
                 plan,
             )
-            if score_this_step and i == last_core_layer and pass_idx == last_pass_idx:
-                b3_state = stack[num_blocks].clone()
+            if score_this_step and i == last_core_layer and pass_idx == last_pass_idx and _SCORER is not None:
+                h_b3 = _SCORER.score_b3(stack[num_blocks])
 
         assert inputs is not None
         out = inputs[0]
 
-        # Score [B3, Final] purely on GPU (BF16 Tensor Cores, 100% CUDA-graph safe)
-        if b3_state is not None and _SCORER is not None and _RISK_BUF is not None:
-            risks = _SCORER(b3_state, out)
+        # Score [B3, Final] purely on GPU (folded BF16 Tensor Cores, 100% CUDA-graph safe)
+        if h_b3 is not None and _SCORER is not None and _RISK_BUF is not None:
+            risks = _SCORER.finish(h_b3, out)
             valid_pos = positions.to(dtype=torch.long).clamp(0, _MAX_POS - 1)
             _RISK_BUF.index_copy_(0, valid_pos, risks)
-            # Optional zero-sync GPU auto-brake: if risk >= thresh, force strict window
-            # [min_pos, max_pos + auto_brake_tokens) without breaking CUDA graph!
-            if _FLY_CTRL is not None and _AUTO_BRAKE_CFG is not None:
+            # Optional zero-sync GPU auto-brake (skipped completely in CUDA graph when
+            # PASS3_AUTO_BRAKE_THRESH > 1.0, saving ~10 dead GPU launches per decode step!)
+            if _AUTO_BRAKE_ENABLED and _FLY_CTRL is not None and _AUTO_BRAKE_CFG is not None:
                 spike = risks.max() >= _AUTO_BRAKE_CFG[0]
                 p_min = valid_pos.min()
                 p_end = valid_pos.max() + _AUTO_BRAKE_CFG[1].to(torch.int64)
-                # Keep existing window if still active, else open new window [p_min, p_end)
-                cur_s, cur_e = _FLY_CTRL[0], _FLY_CTRL[1]
+                cur_s, cur_e = _FLY_CTRL[_IDX_START], _FLY_CTRL[_IDX_UNTIL]
                 active = cur_e > p_min
                 new_s = torch.where(spike, torch.where(active, torch.minimum(cur_s, p_min), p_min), cur_s)
                 new_e = torch.where(spike, torch.where(active, torch.maximum(cur_e, p_end), p_end), cur_e)
-                _FLY_CTRL[0].copy_(new_s)
-                _FLY_CTRL[1].copy_(new_e)
-                _FLY_CTRL[4].add_(spike.to(torch.int64))
+                _FLY_CTRL[_IDX_START].copy_(new_s)
+                _FLY_CTRL[_IDX_UNTIL].copy_(new_e)
+                _FLY_CTRL[_IDX_AUTO_BRAKE].add_(spike.to(torch.int64))
 
         if self.aux_hidden_state_layers:
             if sink is not None:

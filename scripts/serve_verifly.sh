@@ -22,6 +22,12 @@ FLY_WINDOW_SIZE="${FLY_WINDOW_SIZE:-1}"
 FLY_ENTROPY_THRESHOLD="${FLY_ENTROPY_THRESHOLD:-0.30}"
 FLY_ENTROPY_TOP_K="${FLY_ENTROPY_TOP_K:-3}"
 AV_THRESHOLDS="${AV_THRESHOLDS:-0.10,0.15,0.25,0.30}"
+ENABLE_THINK_NUDGE="${ENABLE_THINK_NUDGE:-0}"
+
+EXTRA_VLLM_ARGS=()
+if [ "$ENABLE_THINK_NUDGE" = "1" ]; then
+  EXTRA_VLLM_ARGS+=(--logits-processors think_nudge.adapters.vllm_processor:ThinkNudge)
+fi
 
 docker stop "$CONTAINER_NAME" inkling2-mini-pdl-live >/dev/null 2>&1 || true
 docker rm -f "$CONTAINER_NAME" inkling2-mini-pdl-live >/dev/null 2>&1 || true
@@ -56,7 +62,8 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -e HF_HUB_OFFLINE=1 \
   -e THINK_NUDGE_START=245760 -e THINK_NUDGE_CAP=245760 \
   -e E22_MOE_TRIGGER=1 -e E22_MXFP8_PRELOAD=1 -e E22_SPLITK_MAX_T=32 \
-  -e E22_COMBINE_CONV=1 -e "E22_AV_THRESHOLDS=${AV_THRESHOLDS}" -e E22_AV_MIN=1 \
+  -e E22_COMBINE_CONV=1 -e E22_FP8_SPLITK=1 \
+  -e "E22_AV_THRESHOLDS=${AV_THRESHOLDS}" -e E22_AV_MIN=1 \
   "$IMAGE" \
   --model /model --served-model-name "$SERVED_MODEL_NAME" --host 0.0.0.0 --port 8000 \
   --max-model-len 344064 --max-num-seqs 4 --max-num-batched-tokens 2048 \
@@ -66,7 +73,7 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   --speculative-config "$SPEC_CFG" \
   --compilation-config '{"custom_ops": ["all", "-silu_and_mul"]}' \
   --kernel-config '{"ir_op_priority": {"rms_norm": ["native"], "fused_add_rms_norm": ["native"], "rotary_embedding": ["native"], "rotary_embedding_query_only": ["native"]}}' \
-  --logits-processors think_nudge.adapters.vllm_processor:ThinkNudge >/dev/null
+  "${EXTRA_VLLM_ARGS[@]}" >/dev/null
 
 for _ in $(seq 120); do
   if curl -sf "http://127.0.0.1:${PORT}/v1/models" >/dev/null; then

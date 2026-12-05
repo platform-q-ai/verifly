@@ -142,7 +142,7 @@ def main() -> None:
         f"deferred={res_rw['fly_status']['fly_deferred_steps']}"
     )
     m = re.findall(r"```(?:python)?\n(.*?)```", res_rw["text"], flags=re.S)
-    code = m[0] if m else res_rw["text"]
+    code = "\n\n".join(m) if m else res_rw["text"]
     ns: dict = {}
     exec(compile(code, "<verifly_rewind>", "exec"), ns)
     c = ns["LRUCache"](2)
