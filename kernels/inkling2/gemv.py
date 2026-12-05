@@ -373,8 +373,8 @@ def _e22_fp8_config(n: int, k: int, m: int = 1) -> tuple[int, int, int, int]:
             return 32, 256, 2, 3
         if n == 13824 and k == 2304:  # DFlash2 gate_up_proj at 4-stream: 1.19x faster!
             return 128, 128, 4, 3
-    if _E22_FP8_DFLASH_OPT and m <= 16 and n == 6144 and k == 2304:
-        return 32, 128, 4, 4  # DFlash2 qkv_proj at 1-stream: 1.04x faster!
+    if _E22_FP8_DFLASH_OPT and m <= 16 and k == 2304 and 6000 <= n <= 10000:
+        return 32, 128, 4, 4  # qkvr & DFlash2 qkv_proj at 1-stream: -0.51 us/call, 0-ULP bit-exact!
     if _E22_FP8_TILES == 2 and k < 9216:
         if n <= 3072:
             return 16, 256, 4, 4

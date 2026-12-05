@@ -1112,6 +1112,7 @@ def _e22_cert_greedy_reject_kernel(
     FLY_ENTROPY, FLY_CTRL,
     VOCAB, FLY_ENTROPY_THRESH,
     FLY_WINDOW_SIZE: tl.constexpr,
+    TRACK_STRICT_SUPPRESSED: tl.constexpr = False,
 ):
     """Exact greedy + windowed Dynamic FLy rejection kernel consuming certified top1_ids & fly_entropy."""
     req_idx = tl.program_id(0).to(tl.int64)
@@ -1163,6 +1164,8 @@ def _e22_cert_greedy_reject_kernel(
             else:
                 verifying = accepted
                 accepted_length += accepted
+                if TRACK_STRICT_SUPPRESSED and (not accepted) and is_valid:
+                    tl.atomic_add(FLY_CTRL + 16, 1)
                 tl.store(
                     SAMPLED + req_idx * SAMPLED_STRIDE + i,
                     tl.where(accepted, draft_tok, target_argmax),
@@ -1566,6 +1569,7 @@ class CertW4FP8Head:
         ctrl: torch.Tensor,
         softcap: float,
         round_bf16: bool,
+        track_strict_suppressed: bool = False,
     ) -> None:
         m, k = x.shape
         mp = 16 if m <= 16 else 32
@@ -1717,7 +1721,9 @@ class CertW4FP8Head:
             self._top1_ids, draft_sampled, pos, cu_num_logits,
             self._fly_entropy, ctrl,
             self.vocab, float(fly_entropy_threshold),
-            FLY_WINDOW_SIZE=fly_window_size, num_warps=1,
+            FLY_WINDOW_SIZE=fly_window_size,
+            TRACK_STRICT_SUPPRESSED=track_strict_suppressed,
+            num_warps=1,
         )
 
     def verify_greedy_spec(
@@ -1732,12 +1738,13 @@ class CertW4FP8Head:
         fly_ctrl: torch.Tensor | None = None,
         softcap: float = 30.0,
         round_bf16: bool = True,
+        track_strict_suppressed: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Two-Tier Certified Exact W4 -> FP8 greedy (+ optional Dynamic FLy) speculative verification.
 
         Replaces full FP8 `lm_head` + `_compute_local_logits_stats_kernel` + `_rejection_kernel`
-        for greedy (`T=0`) batches with `M <= 16`. Uses internal CUDA-graph capture so all kernels
-        replay in 1 single `cudaGraphLaunch` (~5 us CPU overhead, zero inter-kernel bubbles!).
+        for greedy (`T=0`) batches (`M <= 32` for exact/strict, `M <= 16` for active FLy). Uses
+        internal CUDA-graph capture so all kernels replay in 1 single `cudaGraphLaunch`.
         """
         m, k = x.shape
         num_reqs = cu_num_logits.shape[0] - 1
@@ -1751,7 +1758,7 @@ class CertW4FP8Head:
             g_key = (
                 m, ds_len, num_reqs, int(num_speculative_steps), int(fly_window_size),
                 round(float(fly_entropy_threshold), 6), round(float(softcap), 4),
-                bool(round_bf16), int(ctrl.data_ptr()),
+                bool(round_bf16), bool(track_strict_suppressed), int(ctrl.data_ptr()),
                 draft_sampled.dtype, pos.dtype, cu_num_logits.dtype,
             )
             entry = self._verify_graphs.get(g_key)
@@ -1764,7 +1771,7 @@ class CertW4FP8Head:
                 g.replay()
                 return out_s.clone(), out_n.clone()
 
-            if g_key in self._verify_warmup_seen and len(self._verify_graphs) < 24:
+            if g_key in self._verify_warmup_seen and len(self._verify_graphs) < 64:
                 # Kernels are already JIT-compiled from the 1st eager call -> capture now!
                 g_x = x.clone()
                 g_draft = draft_sampled.clone()
@@ -1780,7 +1787,7 @@ class CertW4FP8Head:
                     self._verify_greedy_spec_impl(
                         g_x, g_draft, g_pos, g_cu,
                         out_s, out_n, num_reqs, fly_window_size, fly_entropy_threshold,
-                        ctrl, softcap, round_bf16,
+                        ctrl, softcap, round_bf16, track_strict_suppressed,
                     )
                 ctrl.copy_(saved_ctrl)
                 self._verify_graphs[g_key] = (g, g_x, g_draft, g_pos, g_cu, out_s, out_n)
@@ -1795,6 +1802,7 @@ class CertW4FP8Head:
         self._verify_greedy_spec_impl(
             x, draft_sampled, pos, cu_num_logits, sampled, num_sampled,
             num_reqs, fly_window_size, fly_entropy_threshold, ctrl, softcap, round_bf16,
+            track_strict_suppressed,
         )
         return sampled, num_sampled
 
@@ -1935,10 +1943,27 @@ def _install_sample_hook() -> None:
         return
     orig_sample = mr_mod.GPUModelRunner.sample
 
+    def _is_fly_all_strict() -> bool:
+        try:
+            import pass3_fly_sidecar  # type: ignore[import-not-found]
+            return bool(pass3_fly_sidecar.is_all_strict())
+        except Exception:
+            return False
+
     def _patched_sample(self, hidden_states, input_batch, grammar_output):
         global _CERT_FAST_PATH_CALLS
         lm = self.model.get_language_model() if hasattr(self.model, "get_language_model") else self.model
         cert_head = getattr(lm, "_e22_cert_head", None)
+        all_strict = (
+            self.rejection_sampler is not None
+            and self.rejection_sampler.fly_window_size > 0
+            and _is_fly_all_strict()
+        )
+        eff_fly_w = (
+            0
+            if (self.rejection_sampler is None or self.rejection_sampler.fly_window_size == 0 or all_strict)
+            else self.rejection_sampler.fly_window_size
+        )
         if (
             cert_head is not None
             and self.batch_sharder is None
@@ -1947,7 +1972,7 @@ def _install_sample_hook() -> None:
             and input_batch.num_draft_tokens > 0
             and self.rejection_sampler is not None
             and self.sampler is not None
-            and 0 < input_batch.logits_indices.shape[0] <= (cert_head._max_m if self.rejection_sampler.fly_window_size == 0 else min(16, cert_head._max_m))
+            and 0 < input_batch.logits_indices.shape[0] <= (cert_head._max_m if eff_fly_w == 0 else min(16, cert_head._max_m))
         ):
             smp = self.sampler
             rej = self.rejection_sampler
@@ -1980,9 +2005,10 @@ def _install_sample_hook() -> None:
                         pos=pos,
                         cu_num_logits=input_batch.cu_num_logits,
                         num_speculative_steps=rej.num_speculative_steps,
-                        fly_window_size=rej.fly_window_size,
+                        fly_window_size=eff_fly_w,
                         fly_entropy_threshold=rej.fly_entropy_threshold,
                         fly_ctrl=_get_fly_ctrl_tensor(sample_hidden.device),
+                        track_strict_suppressed=all_strict,
                         softcap=cert_head._softcap,
                         round_bf16=cert_head._round_bf16,
                     )
