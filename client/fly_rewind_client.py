@@ -1,25 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 Platform Q.ai
-"""Self-Healing Pass-3 Rewind + Dynamic FLy Client for Inkling 2 Mini (V7.1).
+"""Self-Healing Pass-3 Rewind + Dynamic FLy Client for VeriFly (Inkling 2 Mini).
 
-Streams generation at ~845 tok/s (FLy ON), monitors Pass-3 risk at paragraph
-boundaries (`\\n\\n`) via :8101/risks, and on a risk spike:
-  1. Silently rewinds to just before the spike (instant KV prefix-cache hit).
-  2. Turns FLy OFF (`POST :8101/fly_strict`) across the recovery window so
-     the rewound section runs under 100% strict exact verification.
-  3. Automatically turns FLy BACK ON once generation crosses `until_pos`
-     (or the next clean paragraph clears below `resume_thresh`).
+Uses exact token-ID streaming via `/tokenize` + `/v1/completions` (`return_token_ids=True`):
+  1. Exact prompt length & token positions (zero heuristic offsets, zero re-tokenization drift,
+     100% KV prefix-cache hits on rewind).
+  2. Queries ONLY the single exact slot `pos_of_68014 - 1` immediately before `\\n\\n`
+     (token ID 68014), avoiding false 0.99+ alarms on `p` / `p + 1` in healthy traces.
+  3. Monitors BOTH `<|content_thinking|>` (when `reasoning_effort > 0`) and final
+     `<|content_text|>` seamlessly.
+  4. On a Pass-3 risk spike, silently rewinds `-3` paragraphs by default (`rewind_paragraphs=3`),
+     disables FLy across `[rewind_pos, rewind_pos + strict_recovery_tokens)` via
+     `POST :8101/fly_strict` for 100% strict exact recovery, and automatically resumes FLy
+     afterwards.
 """
 from __future__ import annotations
 
 import json
+import re
 import sys
 import time
 import urllib.request
 from typing import Any
 
+_DEFAULT_DOUBLE_NL_ID = 68014
+_THINK_RE = re.compile(r"<\|content_thinking\|>(.*?)<\|end_message\|>", re.S)
+_TEXT_RE = re.compile(r"<\|content_text\|>(.*?)(?:<\|end_message\|>|$)", re.S)
+_SPECIAL_RE = re.compile(r"<\|[a-z_]+\|>")
 
-def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 30.0) -> dict[str, Any]:
+
+def _http_json(
+    url: str, payload: dict[str, Any] | None = None, timeout: float = 30.0
+) -> dict[str, Any]:
     data = None if payload is None else json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -29,6 +41,18 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout: float =
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _split_inkling_segments(raw_text: str) -> tuple[str, str]:
+    """Split Inkling 2 special-token completion into (thinking, final_text)."""
+    think_parts = _THINK_RE.findall(raw_text)
+    text_parts = _TEXT_RE.findall(raw_text)
+    if think_parts or text_parts:
+        thinking = "\n".join(p.strip() for p in think_parts if p.strip())
+        final_text = "".join(text_parts).strip()
+        return thinking, final_text
+    cleaned = _SPECIAL_RE.sub("", raw_text).strip()
+    return "", cleaned
 
 
 def generate_with_self_healing_fly(
@@ -43,67 +67,75 @@ def generate_with_self_healing_fly(
     spike_thresh: float = 0.70,
     resume_thresh: float = 0.25,
     strict_recovery_tokens: int = 160,
+    rewind_paragraphs: int = 3,
     max_rewinds: int = 3,
-    force_spike_after_chars: int | None = None,  # for deterministic end-to-end testing
+    force_spike_after_boundaries: int | None = None,  # deterministic E2E test hook
 ) -> dict[str, Any]:
-    """Run streaming generation with live Pass-3 spike detection -> silent rewind
-    -> strict exact recovery -> automatic FLy re-enable."""
+    """Stream exact token IDs from `/v1/completions` with Pass-3 `pos_of_68014 - 1`
+    monitoring across thinking & final content -> silent `-N` paragraph rewind
+    -> strict exact recovery -> automatic FLy resume."""
     _http_json(f"{sidecar_base}/reset", {"reset_fly": True})
-    # Disable blind per-token auto-brake: pass3_universal_v2.pt is calibrated for
-    # \n\n paragraph boundaries (0.0% FPR), so this controller gates FLy at \n\n.
+    # Keep blind per-token GPU auto-brake off; this client checks exact pos_of_68014 - 1.
     _http_json(f"{sidecar_base}/fly_auto_brake", {"thresh": 2.0, "tokens": 64})
 
-    # Query exact prompt token length via vLLM /tokenize once (< 2 ms)
-    base_prompt_toks = len(
-        _http_json(f"{vllm_base}/tokenize", {"model": model, "prompt": prompt}).get("tokens", [])
-    ) + 12  # chat template wrapper tokens
+    # 1) Exact chat-templated prompt token IDs (zero heuristic offset)
+    tok_resp = _http_json(
+        f"{vllm_base}/tokenize",
+        {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "add_generation_prompt": True,
+            "chat_template_kwargs": {"reasoning_effort": reasoning_effort},
+        },
+    )
+    base_prompt_ids: list[int] = [int(t) for t in tok_resp["tokens"]]
+    p0 = len(base_prompt_ids)
 
-    prefix_text = ""
-    rewinds = 0
+    # Resolve exact `\n\n` token ID (68014 on Inkling 2 Mini)
+    nn_toks = _http_json(
+        f"{vllm_base}/tokenize",
+        {"model": model, "prompt": "\n\n", "add_special_tokens": False},
+    ).get("tokens", [])
+    nn_id = int(nn_toks[0]) if len(nn_toks) == 1 else _DEFAULT_DOUBLE_NL_ID
+
+    gen_ids: list[int] = []
+    # Exact generated token offsets where each paragraph begins (0 = start of generation)
+    para_starts: list[int] = [0]
+    boundary_risks: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
-    total_gen_tokens = 0
-    t_wall0 = time.perf_counter()
+    rewinds = 0
+    total_streamed_tokens = 0
+    boundaries_seen = 0
     forced_once = False
+    t_wall0 = time.perf_counter()
 
     while True:
-        messages: list[dict[str, str]] = [{"role": "user", "content": prompt}]
+        remaining = max_tokens - len(gen_ids)
+        if remaining <= 0:
+            break
+
+        full_prompt_ids = base_prompt_ids + gen_ids
         body: dict[str, Any] = {
             "model": model,
-            "messages": messages,
-            "max_tokens": max(64, max_tokens - total_gen_tokens),
+            "prompt": full_prompt_ids,
+            "max_tokens": remaining,
             "temperature": temperature,
             "stream": True,
-            "chat_template_kwargs": {"reasoning_effort": reasoning_effort},
+            "return_token_ids": True,
+            "skip_special_tokens": False,
             "vllm_xargs": {"think_nudge": "off"},
-            "stream_options": {"include_usage": True},
         }
-        if prefix_text:
-            messages.append({"role": "assistant", "content": prefix_text})
-            body["continue_final_message"] = True
-            body["add_generation_prompt"] = False
-
         req = urllib.request.Request(
-            f"{vllm_base}/v1/chat/completions",
+            f"{vllm_base}/v1/completions",
             data=json.dumps(body).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
 
-        chunk_buf = ""
-        para_starts: list[tuple[int, int]] = [(0, 0)]  # (char_offset_in_chunk, approx_tok_offset)
-        prefix_toks = (
-            len(_http_json(f"{vllm_base}/tokenize", {"model": model, "prompt": prefix_text}).get("tokens", []))
-            if prefix_text
-            else 0
-        )
-        prompt_toks = base_prompt_toks + prefix_toks
-        chunk_toks = 0
-        triggered_rewind = False
-        strict_active = False
-        strict_checked_para = False
-
         st_before = _http_json(f"{sidecar_base}/fly_status")
-        if st_before["strict_until_pos"] > st_before["strict_start_pos"]:
-            strict_active = True
+        strict_until_target = int(st_before["strict_until_pos"])
+        strict_active = strict_until_target > int(st_before["strict_start_pos"])
+        strict_resume_min_g = len(gen_ids) + 60
+        triggered_rewind = False
 
         with urllib.request.urlopen(req, timeout=300) as resp:
             for raw in resp:
@@ -111,69 +143,61 @@ def generate_with_self_healing_fly(
                 if not s.startswith("data: ") or s == "data: [DONE]":
                     continue
                 j = json.loads(s[6:])
-                if j.get("usage"):
-                    prompt_toks = int(j["usage"].get("prompt_tokens", prompt_toks))
-                    chunk_toks = int(j["usage"].get("completion_tokens", chunk_toks))
-                for c in j.get("choices", []):
-                    d = c.get("delta", {})
-                    piece = d.get("content") or ""
-                    if not piece:
-                        if d.get("reasoning_content") or d.get("reasoning"):
-                            chunk_toks += 1
+                for choice in j.get("choices", []):
+                    new_ids = choice.get("token_ids") or []
+                    if not new_ids:
                         continue
-                    prev_len = len(chunk_buf)
-                    chunk_buf += piece
-                    chunk_toks += 1
+                    for raw_tid in new_ids:
+                        tid = int(raw_tid)
+                        g_idx = len(gen_ids)
+                        exact_pos = p0 + g_idx
+                        gen_ids.append(tid)
+                        total_streamed_tokens += 1
 
-                    # Check paragraph boundaries (\n\n) or closing code-fence (```)
-                    window = chunk_buf[max(0, prev_len - 3) :]
-                    if "\n\n" in window or ("\n```" in window and len(chunk_buf) > 20):
-                        cur_pos = max(1, prompt_toks + chunk_toks - 1)
-                        risk_vals = _http_json(
-                            f"{sidecar_base}/risks",
-                            {"positions": list(range(max(0, cur_pos - 4), cur_pos + 1))},
-                        )["risks"]
-                        max_risk = max(risk_vals) if risk_vals else 0.0
+                        if tid != nn_id or exact_pos <= 0:
+                            continue
+
+                        # Query ONLY the single exact slot immediately before 68014 (\n\n)
+                        pos_check = exact_pos - 1
+                        risk = float(
+                            _http_json(
+                                f"{sidecar_base}/risks", {"positions": [pos_check]}
+                            )["risks"][0]
+                        )
+                        boundaries_seen += 1
+                        boundary_risks.append({"pos": pos_check, "risk": round(risk, 5)})
 
                         synthetic_spike = (
-                            force_spike_after_chars is not None
+                            force_spike_after_boundaries is not None
                             and not forced_once
-                            and len(chunk_buf) >= force_spike_after_chars
+                            and boundaries_seen >= force_spike_after_boundaries
                         )
+                        eff_risk = max(risk, 0.99) if synthetic_spike else risk
                         if synthetic_spike:
                             forced_once = True
-                            max_risk = max(max_risk, 0.99)
 
                         if strict_active:
-                            # Wait until recovery crosses strict_until_pos OR a substantial
-                            # clean paragraph (>= 60 tokens) clears below resume_thresh.
                             if (
-                                cur_pos >= st_before["strict_until_pos"]
-                                or (chunk_toks >= 60 and max_risk < resume_thresh)
+                                exact_pos >= strict_until_target
+                                or (len(gen_ids) >= strict_resume_min_g and eff_risk < resume_thresh)
                             ):
                                 _http_json(f"{sidecar_base}/fly_strict", {"strict": False})
                                 strict_active = False
                                 events.append({
                                     "event": "fly_resumed_after_strict",
-                                    "pos": cur_pos,
-                                    "risk": round(max_risk, 4),
+                                    "pos": pos_check,
+                                    "risk": round(eff_risk, 5),
                                 })
-                        elif max_risk >= spike_thresh and rewinds < max_rewinds:
-                            rewind_char, _ = para_starts[-1]
-                            prefix_text = prefix_text + chunk_buf[:rewind_char]
-                            # Compute exact token position of the rewound assistant prefix!
-                            rewound_prefix_toks = (
-                                len(
-                                    _http_json(
-                                        f"{vllm_base}/tokenize",
-                                        {"model": model, "prompt": prefix_text},
-                                    ).get("tokens", [])
-                                )
-                                if prefix_text
-                                else 0
-                            )
-                            rewind_pos = max(0, base_prompt_toks + rewound_prefix_toks - 16)
-                            until_pos = base_prompt_toks + rewound_prefix_toks + strict_recovery_tokens
+                        elif eff_risk >= spike_thresh and rewinds < max_rewinds:
+                            # Silent -N paragraph rewind (default -3, clamped to 0)
+                            idx = max(0, len(para_starts) - max(1, rewind_paragraphs))
+                            rewind_g_idx = para_starts[idx]
+                            gen_ids = gen_ids[:rewind_g_idx]
+                            para_starts = [p for p in para_starts if p <= rewind_g_idx]
+                            if not para_starts:
+                                para_starts = [0]
+                            rewind_pos = p0 + rewind_g_idx
+                            until_pos = rewind_pos + strict_recovery_tokens
                             _http_json(
                                 f"{sidecar_base}/fly_strict",
                                 {"start_pos": rewind_pos, "until_pos": until_pos},
@@ -182,32 +206,44 @@ def generate_with_self_healing_fly(
                             triggered_rewind = True
                             events.append({
                                 "event": "spike_rewind_to_strict",
-                                "pos": cur_pos,
+                                "spike_pos": pos_check,
                                 "rewind_pos": rewind_pos,
+                                "rewind_paragraphs": rewind_paragraphs,
                                 "strict_until_pos": until_pos,
-                                "risk": round(max_risk, 4),
+                                "risk": round(eff_risk, 5),
                                 "synthetic": synthetic_spike,
                             })
                             break
 
-                        para_starts.append((len(chunk_buf), chunk_toks))
+                        para_starts.append(g_idx + 1)
 
+                    if triggered_rewind:
+                        break
                 if triggered_rewind:
                     break
 
-        total_gen_tokens += chunk_toks
         if not triggered_rewind:
-            prefix_text += chunk_buf
             break
 
     wall_s = max(time.perf_counter() - t_wall0, 1e-6)
+    detok = _http_json(
+        f"{vllm_base}/detokenize", {"model": model, "tokens": gen_ids}
+    )
+    raw_text = str(detok.get("prompt", ""))
+    thinking, final_text = _split_inkling_segments(raw_text)
     final_status = _http_json(f"{sidecar_base}/fly_status")
     return {
-        "text": prefix_text,
+        "text": final_text,
+        "thinking": thinking,
+        "raw_text": raw_text,
+        "token_ids": gen_ids,
+        "prompt_tokens": p0,
+        "committed_tokens": len(gen_ids),
+        "total_streamed_tokens": total_streamed_tokens,
         "rewinds": rewinds,
         "events": events,
+        "boundary_risks": boundary_risks,
         "wall_s": round(wall_s, 3),
-        "approx_tokens": total_gen_tokens,
         "fly_status": final_status,
     }
 
@@ -218,6 +254,8 @@ if __name__ == "__main__":
         if len(sys.argv) > 1
         else "Write a complete Python LRUCache class with O(1) get/put and unit tests. Output only the code."
     )
-    res = generate_with_self_healing_fly(prompt)
-    print(json.dumps({k: v for k, v in res.items() if k != "text"}, indent=2))
-    print(f"Output chars: {len(res['text'])}")
+    effort = float(sys.argv[2]) if len(sys.argv) > 2 else 0.99
+    res = generate_with_self_healing_fly(prompt, reasoning_effort=effort)
+    summary = {k: v for k, v in res.items() if k not in ("text", "thinking", "raw_text", "token_ids")}
+    print(json.dumps(summary, indent=2))
+    print(f"Thinking chars: {len(res['thinking'])} | Final chars: {len(res['text'])}")

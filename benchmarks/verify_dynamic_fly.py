@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Verify VeriFly's live zero-restart Strict <-> FLy toggle and end-to-end
-spike -> silent rewind -> strict recovery -> automatic FLy resume loop."""
+# SPDX-FileCopyrightText: Copyright 2026 Platform Q.ai
+"""Verify VeriFly's live zero-restart Strict <-> FLy toggle, exact pos_of_68014 - 1
+healthy-trace monitoring in thinking mode (effort=0.99), and end-to-end
+spike -> silent -3 paragraph rewind -> strict recovery -> automatic FLy resume."""
 from __future__ import annotations
 
 import hashlib
@@ -85,29 +87,62 @@ def main() -> None:
     tps_s2, h_s2 = _gen(prompt)
 
     _http_json(f"{SIDECAR_BASE}/fly_strict", {"strict": False, "reset_counters": True})
-    tps_f, h_f = _gen(prompt)
+    tps_f, _ = _gen(prompt)
     st_f = _http_json(f"{SIDECAR_BASE}/fly_status")
 
-    print(f"   STRICT: {tps_s1:.1f} / {tps_s2:.1f} tok/s | det={h_s1 == h_s2} | suppressed={st_s['strict_suppressed_steps']} deferred={st_s['fly_deferred_steps']}")
-    print(f"   FLy   : {tps_f:.1f} tok/s | suppressed={st_f['strict_suppressed_steps']} deferred={st_f['fly_deferred_steps']}")
+    print(
+        f"   STRICT: {tps_s1:.1f} / {tps_s2:.1f} tok/s | det={h_s1 == h_s2} "
+        f"| suppressed={st_s['strict_suppressed_steps']} deferred={st_s['fly_deferred_steps']}"
+    )
+    print(
+        f"   FLy   : {tps_f:.1f} tok/s | suppressed={st_f['strict_suppressed_steps']} "
+        f"deferred={st_f['fly_deferred_steps']}"
+    )
     assert h_s1 == h_s2
     assert st_s["strict_suppressed_steps"] > 0 and st_s["fly_deferred_steps"] == 0
     assert st_f["fly_deferred_steps"] > 0 and st_f["strict_suppressed_steps"] == 0
 
-    print("3) Testing end-to-end spike -> silent rewind -> strict recovery -> FLy resume...")
-    res = generate_with_self_healing_fly(
-        "Implement class LRUCache(capacity: int) with get(key)->int (-1 if missing) and put(key, value), "
-        "plus function merge_intervals(intervals: list[list[int]]) -> list[list[int]], "
-        "plus function edit_distance(a: str, b: str) -> int. Output only Python code, no tests.",
+    print("3) Testing healthy thinking-mode trace (effort=0.99, exact pos_of_68014 - 1, 0 false alarms)...")
+    res_think = generate_with_self_healing_fly(
+        "Explain how Dijkstra's algorithm works in 4 short paragraphs and give a brief Python implementation.",
         vllm_base=VLLM_BASE,
         sidecar_base=SIDECAR_BASE,
         model=MODEL,
-        max_tokens=1536,
-        force_spike_after_chars=200,
+        max_tokens=1024,
+        reasoning_effort=0.99,
+        spike_thresh=0.70,
+    )
+    max_healthy_risk = max((b["risk"] for b in res_think["boundary_risks"]), default=0.0)
+    print(
+        f"   Thinking trace: boundaries={len(res_think['boundary_risks'])} "
+        f"max_risk={max_healthy_risk:.5f} rewinds={res_think['rewinds']} "
+        f"thinking_chars={len(res_think['thinking'])} final_chars={len(res_think['text'])}"
+    )
+    assert len(res_think["thinking"]) > 0, "Expected thinking content at effort=0.99"
+    assert len(res_think["boundary_risks"]) >= 2, "Expected >=2 \\n\\n boundaries monitored"
+    assert res_think["rewinds"] == 0, f"Unexpected false rewind on healthy trace: {res_think['events']}"
+
+    print("4) Testing thinking-mode spike -> silent -3 paragraph rewind -> strict recovery -> FLy resume...")
+    res_rw = generate_with_self_healing_fly(
+        "Implement class LRUCache(capacity: int) with get(key)->int (-1 if missing) and put(key, value), "
+        "plus function merge_intervals(intervals: list[list[int]]) -> list[list[int]], "
+        "plus function edit_distance(a: str, b: str) -> int. Output Python code.",
+        vllm_base=VLLM_BASE,
+        sidecar_base=SIDECAR_BASE,
+        model=MODEL,
+        max_tokens=2048,
+        reasoning_effort=0.99,
+        rewind_paragraphs=3,
+        force_spike_after_boundaries=4,
         strict_recovery_tokens=160,
     )
-    m = re.findall(r"```(?:python)?\n(.*?)```", res["text"], flags=re.S)
-    code = m[0] if m else res["text"]
+    print(
+        f"   Rewind trace: rewinds={res_rw['rewinds']} events={res_rw['events']} "
+        f"suppressed={res_rw['fly_status']['strict_suppressed_steps']} "
+        f"deferred={res_rw['fly_status']['fly_deferred_steps']}"
+    )
+    m = re.findall(r"```(?:python)?\n(.*?)```", res_rw["text"], flags=re.S)
+    code = m[0] if m else res_rw["text"]
     ns: dict = {}
     exec(compile(code, "<verifly_rewind>", "exec"), ns)
     c = ns["LRUCache"](2)
@@ -118,9 +153,10 @@ def main() -> None:
     assert c.get(2) == -1
     assert ns["merge_intervals"]([[1, 3], [2, 6], [8, 10]]) == [[1, 6], [8, 10]]
     assert ns["edit_distance"]("horse", "ros") == 3
-    assert res["rewinds"] >= 1
-    assert res["fly_status"]["strict_suppressed_steps"] > 0
-    assert res["fly_status"]["fly_deferred_steps"] > 0
+    assert res_rw["rewinds"] >= 1
+    assert res_rw["fly_status"]["strict_suppressed_steps"] > 0
+    assert res_rw["fly_status"]["fly_deferred_steps"] > 0
+
     _http_json(f"{SIDECAR_BASE}/reset", {"reset_fly": True})
     print("ALL VERIFLY CHECKS PASSED!")
 
