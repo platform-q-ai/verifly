@@ -33,6 +33,7 @@ assert _E22_MOE_TRIGGER in ("0", "1"), f"E22_MOE_TRIGGER must be 0 or 1, got {_E
 _E22_MOE_TRIGGER_BOOL = _E22_MOE_TRIGGER == "1"
 E22_TRIG = tl.constexpr(_E22_MOE_TRIGGER_BOOL)
 _E22_MXFP8_DECODE_SCALED = __import__("os").environ.get("E22_MXFP8_DECODE_SCALED", "0") == "1"
+_E22_MXFP8_EXACT_TILES = __import__("os").environ.get("E22_MXFP8_EXACT_TILES", "0") == "1"
 _E22_MOE_PROJ_TILES = __import__("os").environ.get("E22_MOE_PROJ_TILES", "0") == "1"
 _E22_MOE_CUDA_SM120 = __import__("os").environ.get("E22_MOE_CUDA_SM120", "0") == "1"
 _E22_MOE_CUDA_PDL = __import__("os").environ.get("E22_MOE_CUDA_PDL", "auto")
@@ -405,8 +406,13 @@ def bmm(
                 launch_pdl=True,
             )
             return out
-        block_n, block_t, num_warps = 128, 16, 4
-        if _E22_MXFP8_TILE:
+        block_n, block_t, block_k, num_warps, num_stages = 128, 16, 128, 4, 3
+        if _E22_MXFP8_EXACT_TILES:
+            if k % 256 == 0:
+                block_n, block_k, num_warps, num_stages = 64, 256, 4, 2
+            else:
+                block_n, block_k, num_warps, num_stages = (128 if plan.tile <= 8 else 64), 128, 4, 2
+        elif _E22_MXFP8_TILE:
             block_n, num_warps = _E22_MXFP8_TILE
         _mxfp8_gemm[
             (triton.cdiv(n, block_n), plan.max_ctas * triton.cdiv(plan.tile, block_t))
@@ -424,11 +430,11 @@ def bmm(
             TILE=plan.tile,
             BN=block_n,
             BT=block_t,
-            BK=128,
+            BK=block_k,
             PRELOAD=_E22_MXFP8_PRELOAD and projection == 1 and plan.tile <= 16,
             TRIG=_E22_MOE_TRIGGER_BOOL and plan.tile <= 16,
             num_warps=num_warps,
-            num_stages=3,
+            num_stages=num_stages,
             launch_pdl=True,
         )
         return out
