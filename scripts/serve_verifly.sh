@@ -53,6 +53,7 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -v "$ROOT_DIR/kernels/inkling2/loop.py:$OPS_DIR/loop.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/moe.py:$OPS_DIR/moe.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/moe_sm120.py:$OPS_DIR/moe_sm120.py:ro" \
+  -v "$ROOT_DIR/kernels/inkling2/moe_sm120_cuda.py:$OPS_DIR/moe_sm120_cuda.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/activation.py:$OPS_DIR/activation.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/gemv.py:$OPS_DIR/gemv.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/attention_sm90.py:$OPS_DIR/attention_sm90.py:ro" \
@@ -66,6 +67,8 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -e E22_COMBINE_CONV=1 -e E22_FP8_SPLITK=1 \
   -e E22_ROUTE_TILES=1 -e E22_FP8_DFLASH_OPT=1 -e E22_MOE_PROJ_TILES=1 \
   -e E22_SITU_NW2=1 -e E22_SCONV_TILE_MID=4,128 \
+  -e "E22_MOE_CUDA_SM120=${E22_MOE_CUDA_SM120:-1}" -e "E22_MOE_CUDA_PDL=${E22_MOE_CUDA_PDL:-auto}" \
+  -e "E22_MOE_CUDA_SCOPE=${E22_MOE_CUDA_SCOPE:-tile16_only}" \
   -e "E22_CERT_W4_HEAD=${E22_CERT_W4_HEAD:-1}" -e E22_CERT_W4_MODE=global_cs \
   -e "E22_AV_THRESHOLDS=${AV_THRESHOLDS}" -e E22_AV_MIN=1 \
   "$IMAGE" \
