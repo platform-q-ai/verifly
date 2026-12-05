@@ -36,8 +36,6 @@ SIDECAR_ARGS=()
 if [ -f "$SIDECAR_CKPT" ]; then
   SIDECAR_ARGS=(
     -v "$SIDECAR_CKPT:/pass3_sidecar/pass3_universal_v2.pt:ro"
-    -v "$ROOT_DIR/sidecar:/verifly_sidecar:ro"
-    -e PYTHONPATH=/verifly_sidecar:/opt/think-nudge
     -e PASS3_SIDECAR_CKPT=/pass3_sidecar/pass3_universal_v2.pt
     -e PASS3_SIDECAR_PORT="$SIDECAR_PORT"
     -e PASS3_AUTO_BRAKE_THRESH="${PASS3_AUTO_BRAKE_THRESH:-2.0}"
@@ -55,15 +53,20 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -v "$ROOT_DIR/kernels/inkling2/loop.py:$OPS_DIR/loop.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/moe.py:$OPS_DIR/moe.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/moe_sm120.py:$OPS_DIR/moe_sm120.py:ro" \
+  -v "$ROOT_DIR/kernels/inkling2/activation.py:$OPS_DIR/activation.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/gemv.py:$OPS_DIR/gemv.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/attention_sm90.py:$OPS_DIR/attention_sm90.py:ro" \
   -v "$ROOT_DIR/kernels/spec_decode/rejection_sampler_utils.py:$SPEC_DIR/rejection_sampler_utils.py:ro" \
+  -v "$ROOT_DIR/sidecar:/verifly_sidecar:ro" \
+  -e PYTHONPATH=/verifly_sidecar:/opt/think-nudge \
   "${SIDECAR_ARGS[@]}" \
   -e HF_HUB_OFFLINE=1 \
   -e THINK_NUDGE_START=245760 -e THINK_NUDGE_CAP=245760 \
   -e E22_MOE_TRIGGER=1 -e E22_MXFP8_PRELOAD=1 -e E22_SPLITK_MAX_T=32 \
   -e E22_COMBINE_CONV=1 -e E22_FP8_SPLITK=1 \
   -e E22_ROUTE_TILES=1 -e E22_FP8_DFLASH_OPT=1 -e E22_MOE_PROJ_TILES=1 \
+  -e E22_SITU_NW2=1 -e E22_SCONV_TILE_MID=4,128 \
+  -e "E22_CERT_W4_HEAD=${E22_CERT_W4_HEAD:-1}" -e E22_CERT_W4_MODE=global_cs \
   -e "E22_AV_THRESHOLDS=${AV_THRESHOLDS}" -e E22_AV_MIN=1 \
   "$IMAGE" \
   --model /model --served-model-name "$SERVED_MODEL_NAME" --host 0.0.0.0 --port 8000 \

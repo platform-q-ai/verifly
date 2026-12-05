@@ -131,8 +131,9 @@ def _get_triton_kernels() -> tuple[Any, Any] | None:
 
     @triton.jit
     def _pass3_tail_fused_kernel(
-        Part_b3, Part_fin, LnW, LnB, W2T, B2, W3, B3_scalar, Out,
-        M, MP: tl.constexpr, NK: tl.constexpr,
+        Part_b3, Part_fin, LnW, LnB, W2T, B2, W3, B3_scalar, Out, Pos, RiskBuf,
+        M, MAX_POS, MP: tl.constexpr, NK: tl.constexpr,
+        WRITE_OUT: tl.constexpr, SCATTER_BUF: tl.constexpr,
     ):
         row = tl.program_id(0)
         if row >= M:
@@ -153,7 +154,14 @@ def _get_triton_kernels() -> tuple[Any, Any] | None:
         h2 = tl.sum(a1[:, None] * w2, axis=0) + tl.load(B2 + c64)
         a2 = 0.5 * h2 * (1.0 + tl.extra.cuda.libdevice.erf(h2 * 0.7071067811865475))
         logit = tl.sum(a2 * tl.load(W3 + c64), axis=0) + B3_scalar
-        tl.store(Out + row, tl.sigmoid(logit))
+        risk = tl.sigmoid(logit)
+        is_ok = (risk == risk) & (risk >= 0.0) & (risk <= 1.0)
+        if WRITE_OUT:
+            tl.store(Out + row, tl.where(is_ok, risk, 0.0))
+        if SCATTER_BUF and is_ok:
+            p = tl.load(Pos + row).to(tl.int64)
+            if (p >= 0) & (p < MAX_POS):
+                tl.store(RiskBuf + p, risk)
 
     _TRITON_KERNELS = (_pass3_proj_splitk_kernel, _pass3_tail_fused_kernel)
     return _TRITON_KERNELS
@@ -229,8 +237,15 @@ class _Pass3Scorer(nn.Module):
             return part
         return torch.addmm(self.b1, b3.to(torch.bfloat16) - self.mean_b3, self.w1_b3_t)
 
-    def finish(self, h_b3: torch.Tensor, fin: torch.Tensor) -> torch.Tensor:
-        """Fuse centered Final projection + LayerNorm + GELU + Linear2 + GELU + Linear3 + sigmoid."""
+    def finish(
+        self,
+        h_b3: torch.Tensor,
+        fin: torch.Tensor,
+        positions: torch.Tensor | None = None,
+        risk_buf: torch.Tensor | None = None,
+        return_risks: bool = True,
+    ) -> torch.Tensor | None:
+        """Fuse centered Final projection + LayerNorm + GELU + Linear2 + GELU + Linear3 + sigmoid + NaN-safe risk scatter."""
         if h_b3.ndim == 3 and self._triton_kernels is not None:
             m = fin.shape[0]
             nk, mp = h_b3.shape[0], h_b3.shape[1]
@@ -241,16 +256,25 @@ class _Pass3Scorer(nn.Module):
                 MP=mp, BN=16, BK=128, KCHUNK=384, HAS_BIAS=False,
                 num_warps=4, num_stages=3,
             )
-            out = torch.empty((m,), device=fin.device, dtype=torch.float32)
+            scatter = positions is not None and risk_buf is not None
+            out = torch.empty((m,), device=fin.device, dtype=torch.float32) if return_risks else self.b2_f32
+            pos_ptr = positions if scatter else self.b2_f32
+            buf_ptr = risk_buf if scatter else self.b2_f32
             self._triton_kernels[1][(m,)](
                 h_b3, part_fin,
                 self.ln_w_f32, self.ln_b_f32, self.w2_t_f32, self.b2_f32,
-                self.w3_f32, self.b3_scalar, out,
-                m, MP=mp, NK=nk, num_warps=4,
+                self.w3_f32, self.b3_scalar, out, pos_ptr, buf_ptr,
+                m, _MAX_POS, MP=mp, NK=nk,
+                WRITE_OUT=return_risks, SCATTER_BUF=scatter, num_warps=4,
             )
-            return out
+            return out if return_risks else None
         h1 = torch.addmm(h_b3, fin.to(torch.bfloat16) - self.mean_fin, self.w1_fin_t)
-        return torch.sigmoid(self.tail(h1).squeeze(-1).float())
+        risks = torch.sigmoid(self.tail(h1).squeeze(-1).float())
+        if positions is not None and risk_buf is not None:
+            valid_pos = positions.to(dtype=torch.long).clamp(0, _MAX_POS - 1)
+            finite = torch.isfinite(risks)
+            risk_buf.index_copy_(0, valid_pos, torch.where(finite, risks, risk_buf[valid_pos]))
+        return risks if return_risks else None
 
     def forward(self, b3: torch.Tensor, fin: torch.Tensor) -> torch.Tensor:
         return self.finish(self.score_b3(b3), fin)
@@ -554,14 +578,14 @@ def install_pass3_hook() -> None:
         assert inputs is not None
         out = inputs[0]
 
-        # Score [B3, Final] purely on GPU (folded BF16 Tensor Cores, 100% CUDA-graph safe)
+        # Score [B3, Final] purely on GPU (folded BF16 Tensor Cores + fused NaN-safe risk scatter, 100% CUDA-graph safe)
         if h_b3 is not None and _SCORER is not None and _RISK_BUF is not None:
-            risks = _SCORER.finish(h_b3, out)
-            valid_pos = positions.to(dtype=torch.long).clamp(0, _MAX_POS - 1)
-            _RISK_BUF.index_copy_(0, valid_pos, risks)
+            need_ab = _AUTO_BRAKE_ENABLED and _FLY_CTRL is not None and _AUTO_BRAKE_CFG is not None
+            risks = _SCORER.finish(h_b3, out, positions=positions, risk_buf=_RISK_BUF, return_risks=need_ab)
             # Optional zero-sync GPU auto-brake (skipped completely in CUDA graph when
             # PASS3_AUTO_BRAKE_THRESH > 1.0, saving ~10 dead GPU launches per decode step!)
-            if _AUTO_BRAKE_ENABLED and _FLY_CTRL is not None and _AUTO_BRAKE_CFG is not None:
+            if need_ab and risks is not None:
+                valid_pos = positions.to(dtype=torch.long).clamp(0, _MAX_POS - 1)
                 spike = risks.max() >= _AUTO_BRAKE_CFG[0]
                 p_min = valid_pos.min()
                 p_end = valid_pos.max() + _AUTO_BRAKE_CFG[1].to(torch.int64)
