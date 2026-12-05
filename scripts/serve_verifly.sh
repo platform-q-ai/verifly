@@ -21,7 +21,11 @@ SPEC_DIR="$VLLM_PKG/v1/worker/gpu/spec_decode"
 FLY_WINDOW_SIZE="${FLY_WINDOW_SIZE:-1}"
 FLY_ENTROPY_THRESHOLD="${FLY_ENTROPY_THRESHOLD:-0.30}"
 FLY_ENTROPY_TOP_K="${FLY_ENTROPY_TOP_K:-3}"
+NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-9}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-4}"
 AV_THRESHOLDS="${AV_THRESHOLDS:-0.10,0.15,0.25,0.30}"
+AV_MAX_CAPS="${AV_MAX_CAPS:-9,9,7,7}"
+DFLASH_AUTO_K="${DFLASH_AUTO_K:-9,9,7,7}"
 ENABLE_THINK_NUDGE="${ENABLE_THINK_NUDGE:-0}"
 
 EXTRA_VLLM_ARGS=()
@@ -43,7 +47,7 @@ if [ -f "$SIDECAR_CKPT" ]; then
   )
 fi
 
-SPEC_CFG="{\"method\": \"dflash\", \"model\": \"/draft\", \"num_speculative_tokens\": 7, \"draft_sample_method\": \"probabilistic\", \"rejection_sample_method\": \"fly\", \"fly_window_size\": ${FLY_WINDOW_SIZE}, \"fly_entropy_threshold\": ${FLY_ENTROPY_THRESHOLD}, \"fly_entropy_top_k\": ${FLY_ENTROPY_TOP_K}, \"enable_adaptive_verification\": true, \"kv_cache_dtype\": \"auto\"}"
+SPEC_CFG="{\"method\": \"dflash\", \"model\": \"/draft\", \"num_speculative_tokens\": ${NUM_SPEC_TOKENS}, \"draft_sample_method\": \"probabilistic\", \"rejection_sample_method\": \"fly\", \"fly_window_size\": ${FLY_WINDOW_SIZE}, \"fly_entropy_threshold\": ${FLY_ENTROPY_THRESHOLD}, \"fly_entropy_top_k\": ${FLY_ENTROPY_TOP_K}, \"enable_adaptive_verification\": true, \"kv_cache_dtype\": \"auto\"}"
 
 docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -p "${PORT}:8000" -p "${SIDECAR_PORT}:${SIDECAR_PORT}" \
@@ -58,6 +62,11 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -v "$ROOT_DIR/kernels/inkling2/gemv.py:$OPS_DIR/gemv.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/attention_sm90.py:$OPS_DIR/attention_sm90.py:ro" \
   -v "$ROOT_DIR/kernels/spec_decode/rejection_sampler_utils.py:$SPEC_DIR/rejection_sampler_utils.py:ro" \
+  -v "$ROOT_DIR/kernels/spec_decode/adaptive_verification.py:$SPEC_DIR/adaptive_verification.py:ro" \
+  -v "$ROOT_DIR/kernels/spec_decode/speculator.py:$SPEC_DIR/speculator.py:ro" \
+  -v "$ROOT_DIR/kernels/spec_decode/acceptance_estimator.py:$SPEC_DIR/acceptance_estimator.py:ro" \
+  -v "$ROOT_DIR/kernels/spec_decode/dflash/speculator.py:$SPEC_DIR/dflash/speculator.py:ro" \
+  -v "$ROOT_DIR/kernels/spec_decode/dflash2/speculator.py:$SPEC_DIR/dflash2/speculator.py:ro" \
   -v "$ROOT_DIR/sidecar:/verifly_sidecar:ro" \
   -e PYTHONPATH=/verifly_sidecar:/opt/think-nudge \
   "${SIDECAR_ARGS[@]}" \
@@ -71,9 +80,10 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -e "E22_MOE_CUDA_SCOPE=${E22_MOE_CUDA_SCOPE:-tile16_only}" \
   -e "E22_CERT_W4_HEAD=${E22_CERT_W4_HEAD:-1}" -e E22_CERT_W4_MODE=global_cs \
   -e "E22_AV_THRESHOLDS=${AV_THRESHOLDS}" -e E22_AV_MIN=1 \
+  -e "E22_AV_MAX_CAPS=${AV_MAX_CAPS}" -e "E22_DFLASH_AUTO_K=${DFLASH_AUTO_K}" \
   "$IMAGE" \
   --model /model --served-model-name "$SERVED_MODEL_NAME" --host 0.0.0.0 --port 8000 \
-  --max-model-len 344064 --max-num-seqs 4 --max-num-batched-tokens 2048 \
+  --max-model-len 344064 --max-num-seqs "${MAX_NUM_SEQS}" --max-num-batched-tokens 2048 \
   --gpu-memory-utilization 0.96 --kv-cache-dtype fp8 --language-model-only --enable-prefix-caching \
   --reasoning-parser inkling --enable-auto-tool-choice --tool-call-parser inkling \
   --default-chat-template-kwargs '{"reasoning_effort":0.99}' \
