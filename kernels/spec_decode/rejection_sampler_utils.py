@@ -273,21 +273,21 @@ def _compute_local_logits_stats_kernel(
     COMPUTE_FLY_TOP3: tl.constexpr = False,
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
-
-    if _is_bonus_logit(expanded_local_pos_ptr, logit_idx, num_logits):
-        # Max/argmax and summed exponentials are not needed.
-        return
-
+    is_bonus = _is_bonus_logit(expanded_local_pos_ptr, logit_idx, num_logits)
     draft_step_idx = tl.load(expanded_local_pos_ptr + logit_idx)
     req_state_idx = tl.load(expanded_idx_mapping_ptr + logit_idx).to(tl.int64)
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    if is_bonus and temp != 0.0:
+        # Non-greedy bonus token is resampled directly in _resample_kernel.
+        return
 
     block_idx = tl.program_id(1)
     block_offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = block_offsets < vocab_size
 
     if temp == 0.0:
-        # Greedy sampling. Only the target max/argmax are needed.
+        # Greedy sampling: compute target max/argmax (including bonus row so
+        # _resample_kernel can return immediately for all greedy requests).
         target_logits = tl.load(
             target_logits_ptr + logit_idx * target_logits_stride + block_offsets,
             mask=mask,
@@ -305,7 +305,7 @@ def _compute_local_logits_stats_kernel(
             target_local_max_ptr + logit_idx * target_local_max_stride + block_idx,
             value,
         )
-        if COMPUTE_FLY_TOP3:
+        if COMPUTE_FLY_TOP3 and not is_bonus:
             local_idx = tl.arange(0, BLOCK_SIZE)
             t2 = tl.where(local_idx == idx, float("-inf"), target_logits)
             m2, idx2 = tl.max(t2, axis=0, return_indices=True)
@@ -864,6 +864,20 @@ def _rejection_kernel(
             sampled_ptr + req_idx * sampled_stride + accepted_length,
             rejected_argmax,
         )
+    if is_greedy and accepted_length == num_draft_tokens:
+        bonus_argmax = _compute_global_target_argmax(
+            target_local_max_ptr,
+            target_local_max_stride,
+            target_local_argmax_ptr,
+            target_local_argmax_stride,
+            start_idx + num_draft_tokens,
+            vocab_num_blocks,
+            PADDED_VOCAB_NUM_BLOCKS,
+        )
+        tl.store(
+            sampled_ptr + req_idx * sampled_stride + num_draft_tokens,
+            bonus_argmax,
+        )
 
     tl.store(rejected_steps_ptr + req_idx, accepted_length)
     if USE_BLOCK_VERIFICATION and not is_greedy and accepted_length < num_draft_tokens:
@@ -992,9 +1006,8 @@ def _resample_kernel(
 
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
     is_bonus = resample_token_idx == end_idx - 1
-    if temp == 0.0 and not is_bonus:
-        # Greedy + non-bonus token. No resampling needed because
-        # the target argmax is already in the sampled tensor.
+    if temp == 0.0:
+        # Greedy (rejected or bonus): target argmax is already in sampled.
         return
 
     rejected_draft_token = tl.load(
@@ -1197,10 +1210,8 @@ def _insert_resampled_kernel(
     tl.store(num_sampled_ptr + req_idx, num_sampled + 1)
 
     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
-    is_bonus = resample_token_idx == end_idx - 1
-    if temp == 0.0 and not is_bonus:
-        # Greedy + non-bonus token. The target argmax is already
-        # in the sampled tensor.
+    if temp == 0.0:
+        # Greedy (rejected or bonus): target argmax is already in sampled.
         return
 
     # Insert the resampled token.

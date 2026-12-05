@@ -272,24 +272,39 @@ def _e22_splitk_reduce_kernel(
     tl.store(Y + row * SY + cols, acc.to(Y.dtype.element_ty), cm)
 
 
-def _e22_fp8_splitk_config(n: int, k: int) -> tuple[int, int, int, int, int] | None:
-    """Wave-aligned Split-K for small-N starved FP8 GEMVs (e.g. DFlash conv_proj N=576, K=2304).
+_E22_FP8_DFLASH_OPT = __import__("os").environ.get("E22_FP8_DFLASH_OPT", "0") == "1"
 
-    BN=32, BK=256, SK=9 yields 162 CTAs (0.95 wave on 170 SMs, 1.41-1.54x faster at M=1..32).
+
+def _e22_fp8_splitk_config(n: int, k: int, m: int = 1) -> tuple[int, int, int, int, int] | None:
+    """Wave-aligned Split-K for DFlash 2 starved FP8 GEMVs (100% disjoint from target shapes).
+
+    - conv_proj (N=576, K=2304): BN=32, BK=256, SK=9 -> 162 CTAs (1.41-1.54x at M=1..32).
+    - DFlash fc/down/o_proj (N<=2560, K>=4096) when E22_FP8_DFLASH_OPT=1:
+      M<=16: BN=32, BK=128/256, SK=4 (df_down 1.09x, df_fc 1.04x).
+      M>16:  BN=64 (or 32 for K>=9216), BK=128, SK=4 (df_fc 1.37x, df_down 1.28x, df_o_proj 1.17x).
     """
-    if not _E22_FP8_SPLITK or n > 1024 or k < 1024:
+    if not _E22_FP8_SPLITK or k < 1024:
         return None
-    bn = 32
-    bk = 256 if k >= 2048 else 128
-    n_tiles = triton.cdiv(n, bn)
-    k_tiles = triton.cdiv(k, bk)
-    max_sk = min(k_tiles, 16, max(1, _SM120_NUM_SMS // max(n_tiles, 1)))
-    if max_sk < 2:
-        return None
-    divisors = [s for s in range(2, max_sk + 1) if k_tiles % s == 0]
-    sk = divisors[-1] if (divisors and n_tiles * divisors[-1] >= int(0.80 * n_tiles * max_sk)) else max_sk
-    stages = 2 if triton.cdiv(k_tiles, sk) <= 2 else 3
-    return bn, bk, sk, 4, stages
+    if n <= 1024:
+        bn = 32
+        bk = 256 if k >= 2048 else 128
+        n_tiles = triton.cdiv(n, bn)
+        k_tiles = triton.cdiv(k, bk)
+        max_sk = min(k_tiles, 16, max(1, _SM120_NUM_SMS // max(n_tiles, 1)))
+        if max_sk < 2:
+            return None
+        divisors = [s for s in range(2, max_sk + 1) if k_tiles % s == 0]
+        sk = divisors[-1] if (divisors and n_tiles * divisors[-1] >= int(0.80 * n_tiles * max_sk)) else max_sk
+        stages = 2 if triton.cdiv(k_tiles, sk) <= 2 else 3
+        return bn, bk, sk, 4, stages
+    if _E22_FP8_DFLASH_OPT and n <= 2560 and k >= 4096:
+        if m > 16:
+            bn = 32 if k >= 9216 else 64
+            return bn, 128, 4, 4, 3
+        if k >= 6144:
+            bk = 256 if k >= 9216 else 128
+            return 32, bk, 4, 4, 3
+    return None
 
 
 def _e22_fp8_weight(weight: torch.Tensor):
@@ -353,13 +368,20 @@ _E22_FP8_TILES = int(_E22_FP8_TILES)
 def _e22_fp8_config(n: int, k: int, m: int = 1) -> tuple[int, int, int, int]:
     """(BN, BK, warps, stages) from host/gemv_bench.py on the 5090; E22_FP8_TILES=2 adds the row count
     (r2/gemv_tune.py): the N <= 3072 shapes take BN 16, and above 16 rows the large ones take BN 64 / BK 128."""
+    if _E22_FP8_DFLASH_OPT and m > 16:
+        if n == 6144 and k == 2304:  # DFlash2 qkv_proj at 4-stream: 1.42x faster!
+            return 32, 256, 2, 3
+        if n == 13824 and k == 2304:  # DFlash2 gate_up_proj at 4-stream: 1.19x faster!
+            return 128, 128, 4, 3
+    if _E22_FP8_DFLASH_OPT and m <= 16 and n == 6144 and k == 2304:
+        return 32, 128, 4, 4  # DFlash2 qkv_proj at 1-stream: 1.04x faster!
     if _E22_FP8_TILES == 2 and k < 9216:
         if n <= 3072:
             return 16, 256, 4, 4
         if m > 16 and n < 100_000:
             return 64, 128, 4, 4
     if n > 100_000:
-        return 32, 128, 4, 3
+        return (128, 128, 4, 3) if (_E22_FP8_DFLASH_OPT and m > 16) else (32, 128, 4, 3)
     if n <= 1024 or k >= 9216:
         return 16, 256, 4, 4 if n > 1024 else 3
     if n >= 9216:
@@ -386,7 +408,7 @@ def sm12x_bf16_gemv(
     if m and _E22_FP8:
         q = _e22_fp8_weight(weight)
         if q is not None:
-            sk_cfg = _e22_fp8_splitk_config(n, k)
+            sk_cfg = _e22_fp8_splitk_config(n, k, m)
             if sk_cfg is not None:
                 bn, bk, split_k, warps, stages = sk_cfg
                 partial = torch.empty((split_k, m, n), device=x2.device, dtype=torch.float32)
