@@ -63,6 +63,7 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -e THINK_NUDGE_START=245760 -e THINK_NUDGE_CAP=245760 \
   -e E22_MOE_TRIGGER=1 -e E22_MXFP8_PRELOAD=1 -e E22_SPLITK_MAX_T=32 \
   -e E22_COMBINE_CONV=1 -e E22_FP8_SPLITK=1 \
+  -e E22_ROUTE_TILES=1 -e E22_FP8_DFLASH_OPT=1 -e E22_MOE_PROJ_TILES=1 \
   -e "E22_AV_THRESHOLDS=${AV_THRESHOLDS}" -e E22_AV_MIN=1 \
   "$IMAGE" \
   --model /model --served-model-name "$SERVED_MODEL_NAME" --host 0.0.0.0 --port 8000 \

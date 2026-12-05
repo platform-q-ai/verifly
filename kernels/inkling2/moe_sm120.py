@@ -32,6 +32,8 @@ _E22_MOE_TRIGGER = __import__("os").environ.get("E22_MOE_TRIGGER", "0")
 assert _E22_MOE_TRIGGER in ("0", "1"), f"E22_MOE_TRIGGER must be 0 or 1, got {_E22_MOE_TRIGGER!r}"
 _E22_MOE_TRIGGER_BOOL = _E22_MOE_TRIGGER == "1"
 E22_TRIG = tl.constexpr(_E22_MOE_TRIGGER_BOOL)
+_E22_MXFP8_DECODE_SCALED = __import__("os").environ.get("E22_MXFP8_DECODE_SCALED", "0") == "1"
+_E22_MOE_PROJ_TILES = __import__("os").environ.get("E22_MOE_PROJ_TILES", "0") == "1"
 
 
 @triton.jit
@@ -54,21 +56,29 @@ def _expert_gemm(
     PDL_WAIT: tl.constexpr = False,
     PRELOAD: tl.constexpr = 0,
     TRIG: tl.constexpr = False,
+    SWAP_GRID: tl.constexpr = False,
 ):
     # E22_XPDL: PDL_WAIT waits at entry (the tiles come from the predecessor); PRELOAD (down GEMM) reads the tiles
     # and its first weight K-tile before the wait (see patch_xpdl.py for why the tiles are complete by then).
     if PDL_WAIT:
         tl.extra.cuda.gdc_wait()
-    tile = tl.program_id(0)
+    if SWAP_GRID:
+        pid_n = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        tile = tl.program_id(2)
+    else:
+        tile = tl.program_id(0)
+        pid_m = tl.program_id(1)
+        pid_n = tl.program_id(2)
     if tile >= tl.load(Tiles + 2 * MAX_CTAS):
         if PRELOAD > 0 and tile == 0:
             tl.extra.cuda.gdc_wait()
         return
     expert = tl.load(Tiles + tile).to(tl.int64)
     row_end = tl.load(Tiles + MAX_CTAS + tile)
-    rows = tile * TILE + tl.program_id(1) * BM + tl.arange(0, BM)
+    rows = tile * TILE + pid_m * BM + tl.arange(0, BM)
     valid = rows < tl.minimum(row_end, (tile + 1) * TILE)
-    cols = tl.program_id(2) * BN + tl.arange(0, BN)
+    cols = pid_n * BN + tl.arange(0, BN)
     acc = tl.zeros((BM, BN), tl.float32)
     k_first = 0
     if PRELOAD > 0:
@@ -266,12 +276,17 @@ def _mxfp8_gemm_scaled(
     BN: tl.constexpr,
     BT: tl.constexpr,
     BK: tl.constexpr,
+    PRELOAD: tl.constexpr = False,
+    TRIG: tl.constexpr = False,
 ):
     T_BLOCKS: tl.constexpr = tl.cdiv(TILE, BT)
-    tl.extra.cuda.gdc_wait()
+    if not PRELOAD:
+        tl.extra.cuda.gdc_wait()
     pid_t = tl.program_id(1)
     tile = pid_t // T_BLOCKS
     if tile >= tl.load(Tiles + 2 * MAX_CTAS):
+        if PRELOAD and tile == 0:
+            tl.extra.cuda.gdc_wait()
         return
     expert = tl.load(Tiles + tile).to(tl.int64)
     row_end = tl.load(Tiles + MAX_CTAS + tile)
@@ -282,7 +297,18 @@ def _mxfp8_gemm_scaled(
     weight = Weight + expert * N * K
     weight_scale = WeightScale + expert * N * (K // 32)
     acc = tl.zeros((BN, BT), tl.float32)
-    for k in range(0, K, BK):
+    k_first = 0
+    if PRELOAD:
+        kp0 = tl.arange(0, BK)
+        kg0 = tl.arange(0, BK // 32)
+        w0 = tl.load(weight + cols[:, None].to(tl.int64) * K + kp0[None, :], col_mask[:, None], other=0.0)
+        w_scale0 = tl.load(weight_scale + cols[:, None] * (K // 32) + kg0[None, :], col_mask[:, None], other=0)
+        tl.extra.cuda.gdc_wait()
+        a0 = tl.load(Act + rows[:, None].to(tl.int64) * K + kp0[None, :], row_mask[:, None], other=0.0)
+        a_scale0 = tl.load(ActScale + _scale_offsets(rows[:, None], kg0[None, :], K // 32, TILE), row_mask[:, None], other=0)
+        acc = tl.dot_scaled(w0, w_scale0, "e4m3", tl.trans(a0), a_scale0, "e4m3", acc)
+        k_first = BK
+    for k in range(k_first, K, BK):
         kp = k + tl.arange(0, BK)
         kg = k // 32 + tl.arange(0, BK // 32)
         w = tl.load(weight + cols[:, None].to(tl.int64) * K + kp[None, :], col_mask[:, None], other=0.0)
@@ -290,6 +316,8 @@ def _mxfp8_gemm_scaled(
         a = tl.load(Act + rows[:, None].to(tl.int64) * K + kp[None, :], row_mask[:, None], other=0.0)
         a_scale = tl.load(ActScale + _scale_offsets(rows[:, None], kg[None, :], K // 32, TILE), row_mask[:, None], other=0)
         acc = tl.dot_scaled(w, w_scale, "e4m3", tl.trans(a), a_scale, "e4m3", acc)
+    if TRIG:
+        tl.extra.cuda.gdc_launch_dependents()
     acc = acc * tl.load(ExpertScale + expert)
     tl.store(
         Out + rows[None, :].to(tl.int64) * N + cols[:, None],
@@ -337,6 +365,41 @@ def bmm(
                 launch_pdl=True,
             )
             return out
+        if _E22_MXFP8_DECODE_SCALED:
+            if plan.max_ctas >= 96:
+                if projection == 0 and k % 256 == 0:
+                    block_n, block_t, block_k, num_warps, num_stages = 64, 16, 256, 4, 2
+                else:
+                    block_n, block_t, block_k, num_warps, num_stages = 32, 16, 128, 2, 3
+            else:
+                if projection == 0:
+                    block_n, block_t, block_k, num_warps, num_stages = 128, 16, 128, 4, 2
+                else:
+                    block_n, block_t, block_k, num_warps, num_stages = 32, 16, 128, 4, 3
+            _mxfp8_gemm_scaled[
+                (triton.cdiv(n, block_n), plan.max_ctas * triton.cdiv(plan.tile, block_t))
+            ](
+                act,
+                act_scale,
+                weight,
+                weight_scale,
+                ones,
+                out,
+                tiles,
+                MAX_CTAS=plan.max_ctas,
+                N=n,
+                K=k,
+                TILE=plan.tile,
+                BN=block_n,
+                BT=block_t,
+                BK=block_k,
+                PRELOAD=_E22_MXFP8_PRELOAD and projection == 1 and plan.tile <= 16,
+                TRIG=_E22_MOE_TRIGGER_BOOL and plan.tile <= 16,
+                num_warps=num_warps,
+                num_stages=num_stages,
+                launch_pdl=True,
+            )
+            return out
         block_n, block_t, num_warps = 128, 16, 4
         if _E22_MXFP8_TILE:
             block_n, num_warps = _E22_MXFP8_TILE
@@ -368,9 +431,14 @@ def bmm(
     n, k = weight.shape[1], weight.shape[2] * 2
     block_m, block_n, num_warps = 32, 64, 4
     block_k, num_stages = 512, 2
+    swap_grid = False
     if _E22_MOE_TILES and plan.tile <= 16:
         if plan.max_ctas >= 96:
-            block_m, block_n, block_k, num_warps, num_stages = 16, 64, 512, 4, 3
+            if _E22_MOE_PROJ_TILES and projection == 1 and k == 1152:
+                block_m, block_n, block_k, num_warps, num_stages = 16, 64, 128, 2, 3
+                swap_grid = True
+            else:
+                block_m, block_n, block_k, num_warps, num_stages = 16, 64, 512, 4, 3
         else:
             block_m, block_n, block_k, num_warps, num_stages = 16, 32, 256, 2, 3
     if plan.tile >= 128 and n == 2304 and k in (1152, 2304):
@@ -382,9 +450,12 @@ def bmm(
         num_stages = 3
     out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
     assert projection in (0, 1), projection
-    _expert_gemm[
-        (plan.max_ctas, triton.cdiv(plan.tile, block_m), triton.cdiv(n, block_n))
-    ](
+    grid = (
+        (triton.cdiv(n, block_n), triton.cdiv(plan.tile, block_m), plan.max_ctas)
+        if swap_grid
+        else (plan.max_ctas, triton.cdiv(plan.tile, block_m), triton.cdiv(n, block_n))
+    )
+    _expert_gemm[grid](
         act,
         act_scale,
         row_scale,
@@ -403,6 +474,7 @@ def bmm(
         PDL_WAIT=_E22_XPDL > 0 and projection == 0,
         PRELOAD=_E22_XPDL if projection == 1 else 0,
         TRIG=_E22_MOE_TRIGGER_BOOL and plan.tile <= 16,
+        SWAP_GRID=swap_grid,
         num_warps=num_warps,
         num_stages=num_stages,
         launch_pdl=_E22_XPDL > 0,

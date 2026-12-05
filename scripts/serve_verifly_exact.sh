@@ -14,6 +14,7 @@ CACHE_VOLUME="${CACHE_VOLUME:-inkling2-mini-cache}"
 
 VLLM_PKG="${VLLM_PKG:-/usr/local/lib/python3.14/dist-packages/vllm}"
 OPS_DIR="$VLLM_PKG/models/inkling2/nvidia/ops"
+SPEC_DIR="$VLLM_PKG/v1/worker/gpu/spec_decode"
 AV_THRESHOLDS="${AV_THRESHOLDS:-0.10,0.15,0.25,0.30}"
 ENABLE_THINK_NUDGE="${ENABLE_THINK_NUDGE:-0}"
 
@@ -35,10 +36,12 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -v "$ROOT_DIR/kernels/inkling2/moe_sm120.py:$OPS_DIR/moe_sm120.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/gemv.py:$OPS_DIR/gemv.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/attention_sm90.py:$OPS_DIR/attention_sm90.py:ro" \
+  -v "$ROOT_DIR/kernels/spec_decode/rejection_sampler_utils.py:$SPEC_DIR/rejection_sampler_utils.py:ro" \
   -e HF_HUB_OFFLINE=1 \
   -e THINK_NUDGE_START=245760 -e THINK_NUDGE_CAP=245760 \
   -e E22_MOE_TRIGGER=1 -e E22_MXFP8_PRELOAD=1 -e E22_SPLITK_MAX_T=32 \
   -e E22_COMBINE_CONV=1 -e E22_FP8_SPLITK=1 \
+  -e E22_ROUTE_TILES=1 -e E22_FP8_DFLASH_OPT=1 -e E22_MOE_PROJ_TILES=1 \
   -e "E22_AV_THRESHOLDS=${AV_THRESHOLDS}" -e E22_AV_MIN=1 \
   "$IMAGE" \
   --model /model --served-model-name "$SERVED_MODEL_NAME" --host 0.0.0.0 --port 8000 \
