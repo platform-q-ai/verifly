@@ -34,6 +34,11 @@ _E22_MOE_TRIGGER_BOOL = _E22_MOE_TRIGGER == "1"
 E22_TRIG = tl.constexpr(_E22_MOE_TRIGGER_BOOL)
 _E22_MXFP8_DECODE_SCALED = __import__("os").environ.get("E22_MXFP8_DECODE_SCALED", "0") == "1"
 _E22_MOE_PROJ_TILES = __import__("os").environ.get("E22_MOE_PROJ_TILES", "0") == "1"
+_E22_MOE_CUDA_SM120 = __import__("os").environ.get("E22_MOE_CUDA_SM120", "0") == "1"
+_E22_MOE_CUDA_PDL = __import__("os").environ.get("E22_MOE_CUDA_PDL", "auto")
+_E22_MOE_CUDA_SCOPE = __import__("os").environ.get("E22_MOE_CUDA_SCOPE", "tile16_only")
+assert _E22_MOE_CUDA_PDL in ("auto", "0", "1"), _E22_MOE_CUDA_PDL
+assert _E22_MOE_CUDA_SCOPE in ("all", "tile16_only", "tile16_p1_only", "p1_only", "tile16_and_p1"), _E22_MOE_CUDA_SCOPE
 
 
 @triton.jit
@@ -429,6 +434,22 @@ def bmm(
         return out
     assert weight.dtype == torch.uint8
     n, k = weight.shape[1], weight.shape[2] * 2
+    if _E22_MOE_CUDA_SM120 and row_scale is not None and plan.tile in (8, 16) and n == 2304 and k in (2304, 1152):
+        use_cuda = (
+            _E22_MOE_CUDA_SCOPE == "all"
+            or (_E22_MOE_CUDA_SCOPE == "tile16_only" and plan.tile == 16)
+            or (_E22_MOE_CUDA_SCOPE == "tile16_p1_only" and plan.tile == 16 and projection == 1)
+            or (_E22_MOE_CUDA_SCOPE == "p1_only" and projection == 1)
+            or (_E22_MOE_CUDA_SCOPE == "tile16_and_p1" and (plan.tile == 16 or projection == 1))
+        )
+        if use_cuda:
+            from .moe_sm120_cuda import bmm_cuda_nvfp4
+            cuda_out = bmm_cuda_nvfp4(
+                act, act_scale, row_scale, weight, weight_scale, ones, tiles,
+                plan.max_ctas, plan.tile, n, k, projection, _E22_MOE_CUDA_PDL,
+            )
+            if cuda_out is not None:
+                return cuda_out
     block_m, block_n, num_warps = 32, 64, 4
     block_k, num_stages = 512, 2
     swap_grid = False
