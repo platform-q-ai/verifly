@@ -1,0 +1,88 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# VeriFly live server: Blackwell sm_120 PDL/MXFP8/NVFP4 kernels + Risk-Aware Dynamic FLy.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONTAINER_NAME="${CONTAINER_NAME:-verifly}"
+IMAGE="${IMAGE:-inkling-2-mini-5090:r2}"
+MODEL_DIR="${MODEL_DIR:-$HOME/models/Inkling-2-Mini}"
+DRAFT_DIR="${DRAFT_DIR:-$HOME/models/Inkling-2-Mini-DFlash2}"
+SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-inkling-2-mini}"
+PORT="${PORT:-8100}"
+SIDECAR_PORT="${SIDECAR_PORT:-8101}"
+SIDECAR_CKPT="${SIDECAR_CKPT:-/tmp/pass3_sidecar/pass3_universal_v2.pt}"
+CACHE_VOLUME="${CACHE_VOLUME:-inkling2-mini-cache}"
+
+VLLM_PKG="${VLLM_PKG:-/usr/local/lib/python3.14/dist-packages/vllm}"
+OPS_DIR="$VLLM_PKG/models/inkling2/nvidia/ops"
+SPEC_DIR="$VLLM_PKG/v1/worker/gpu/spec_decode"
+
+FLY_WINDOW_SIZE="${FLY_WINDOW_SIZE:-1}"
+FLY_ENTROPY_THRESHOLD="${FLY_ENTROPY_THRESHOLD:-0.30}"
+FLY_ENTROPY_TOP_K="${FLY_ENTROPY_TOP_K:-3}"
+AV_THRESHOLDS="${AV_THRESHOLDS:-0.10,0.15,0.25,0.30}"
+
+docker stop "$CONTAINER_NAME" inkling2-mini-pdl-live >/dev/null 2>&1 || true
+docker rm -f "$CONTAINER_NAME" inkling2-mini-pdl-live >/dev/null 2>&1 || true
+
+SIDECAR_ARGS=()
+if [ -f "$SIDECAR_CKPT" ]; then
+  SIDECAR_ARGS=(
+    -v "$SIDECAR_CKPT:/pass3_sidecar/pass3_universal_v2.pt:ro"
+    -v "$ROOT_DIR/sidecar:/verifly_sidecar:ro"
+    -e PYTHONPATH=/verifly_sidecar:/opt/think-nudge
+    -e PASS3_SIDECAR_CKPT=/pass3_sidecar/pass3_universal_v2.pt
+    -e PASS3_SIDECAR_PORT="$SIDECAR_PORT"
+    -e PASS3_AUTO_BRAKE_THRESH="${PASS3_AUTO_BRAKE_THRESH:-2.0}"
+    -e PASS3_AUTO_BRAKE_TOKENS="${PASS3_AUTO_BRAKE_TOKENS:-64}"
+  )
+fi
+
+SPEC_CFG="{\"method\": \"dflash\", \"model\": \"/draft\", \"num_speculative_tokens\": 7, \"draft_sample_method\": \"probabilistic\", \"rejection_sample_method\": \"fly\", \"fly_window_size\": ${FLY_WINDOW_SIZE}, \"fly_entropy_threshold\": ${FLY_ENTROPY_THRESHOLD}, \"fly_entropy_top_k\": ${FLY_ENTROPY_TOP_K}, \"enable_adaptive_verification\": true, \"kv_cache_dtype\": \"auto\"}"
+
+docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
+  -p "${PORT}:8000" -p "${SIDECAR_PORT}:${SIDECAR_PORT}" \
+  -v "$MODEL_DIR:/model:ro" \
+  -v "$DRAFT_DIR:/draft:ro" \
+  -v "${CACHE_VOLUME}:/root/.cache" \
+  -v "$ROOT_DIR/kernels/inkling2/loop.py:$OPS_DIR/loop.py:ro" \
+  -v "$ROOT_DIR/kernels/inkling2/moe.py:$OPS_DIR/moe.py:ro" \
+  -v "$ROOT_DIR/kernels/inkling2/moe_sm120.py:$OPS_DIR/moe_sm120.py:ro" \
+  -v "$ROOT_DIR/kernels/inkling2/gemv.py:$OPS_DIR/gemv.py:ro" \
+  -v "$ROOT_DIR/kernels/inkling2/attention_sm90.py:$OPS_DIR/attention_sm90.py:ro" \
+  -v "$ROOT_DIR/kernels/spec_decode/rejection_sampler_utils.py:$SPEC_DIR/rejection_sampler_utils.py:ro" \
+  "${SIDECAR_ARGS[@]}" \
+  -e HF_HUB_OFFLINE=1 \
+  -e THINK_NUDGE_START=245760 -e THINK_NUDGE_CAP=245760 \
+  -e E22_MOE_TRIGGER=1 -e E22_MXFP8_PRELOAD=1 -e E22_SPLITK_MAX_T=32 \
+  -e E22_COMBINE_CONV=1 -e "E22_AV_THRESHOLDS=${AV_THRESHOLDS}" -e E22_AV_MIN=1 \
+  "$IMAGE" \
+  --model /model --served-model-name "$SERVED_MODEL_NAME" --host 0.0.0.0 --port 8000 \
+  --max-model-len 344064 --max-num-seqs 4 --max-num-batched-tokens 2048 \
+  --gpu-memory-utilization 0.96 --kv-cache-dtype fp8 --language-model-only --enable-prefix-caching \
+  --reasoning-parser inkling --enable-auto-tool-choice --tool-call-parser inkling \
+  --default-chat-template-kwargs '{"reasoning_effort":0.99}' \
+  --speculative-config "$SPEC_CFG" \
+  --compilation-config '{"custom_ops": ["all", "-silu_and_mul"]}' \
+  --kernel-config '{"ir_op_priority": {"rms_norm": ["native"], "fused_add_rms_norm": ["native"], "rotary_embedding": ["native"], "rotary_embedding_query_only": ["native"]}}' \
+  --logits-processors think_nudge.adapters.vllm_processor:ThinkNudge >/dev/null
+
+for _ in $(seq 120); do
+  if curl -sf "http://127.0.0.1:${PORT}/v1/models" >/dev/null; then
+    echo "=== VeriFly (${CONTAINER_NAME}) READY on :${PORT} (model=${SERVED_MODEL_NAME}) ==="
+    break
+  fi
+  [ "$(docker inspect -f "{{.State.Running}}" "$CONTAINER_NAME")" = true ] || {
+    docker logs "$CONTAINER_NAME" 2>&1 | tail -35
+    exit 1
+  }
+  sleep 2
+done
+curl -sf "http://127.0.0.1:${PORT}/v1/models" >/dev/null || { echo "TIMEOUT"; exit 1; }
+
+if [ -f "$SIDECAR_CKPT" ]; then
+  curl -sf -X POST "http://127.0.0.1:${SIDECAR_PORT}/reset" \
+    -H "Content-Type: application/json" -d '{"reset_fly": true}' >/dev/null || true
+  curl -sf "http://127.0.0.1:${SIDECAR_PORT}/fly_status" && echo ""
+fi
