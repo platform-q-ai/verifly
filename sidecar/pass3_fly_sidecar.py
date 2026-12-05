@@ -39,6 +39,7 @@ _SCORER: "_Pass3Scorer | None" = None
 _FLY_CTRL: torch.Tensor | None = None  # [32] int64 on GPU (2x 128B cache lines)
 _AUTO_BRAKE_CFG: torch.Tensor | None = None  # [2] fp32: [thresh, tokens] on GPU
 _AUTO_BRAKE_ENABLED = False
+_ALL_STRICT = False
 _SERVER_STARTED = False
 _MAX_POS = 344_064
 _SCORE_PREFILL = os.environ.get("PASS3_SCORE_PREFILL", "0") == "1"
@@ -67,6 +68,11 @@ def get_fly_ctrl_tensor(device: torch.device | None = None) -> torch.Tensor:
         )
         _FLY_CTRL = torch.zeros(_FLY_CTRL_SIZE, dtype=torch.int64, device=dev)
     return _FLY_CTRL
+
+
+def is_all_strict() -> bool:
+    """True when /fly_strict globally forces strict verification across all positions."""
+    return _ALL_STRICT
 
 
 class _ResidualEnergyHead(nn.Module):
@@ -343,9 +349,11 @@ def _start_http_sidecar(port: int) -> None:
                 return
 
             if self.path == "/reset":
+                global _ALL_STRICT
                 buf.zero_()
                 if _FLY_CTRL is not None and data.get("reset_fly", False):
                     _FLY_CTRL.zero_()
+                    _ALL_STRICT = False
                 self._send_json(200, {"ok": True})
                 return
 
@@ -365,6 +373,7 @@ def _start_http_sidecar(port: int) -> None:
                     return
                 ctrl[_IDX_START] = start_pos
                 ctrl[_IDX_UNTIL] = until_pos
+                _ALL_STRICT = (start_pos == 0 and until_pos >= _MAX_POS)
                 if data.get("reset_counters", False):
                     ctrl[_IDX_SUPPRESSED : _IDX_AUTO_BRAKE + 1].zero_()
                 self._send_json(200, {
