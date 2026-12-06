@@ -337,10 +337,15 @@ class DraftModelSpeculator(BaseSpeculator):
                     "use_local_argmax_reduction never materializes. Disable one "
                     "of them."
                 )
+            always_strict = (
+                getattr(self.speculative_config, "rejection_sample_method", "standard")
+                != "fly"
+            )
             self.acceptance_estimator = OnlineAcceptanceEstimator(
                 self.max_num_reqs,
                 self.num_speculative_steps,
                 self.device,
+                always_strict=always_strict,
             )
 
     def free_unused_weights(self, target_model: nn.Module) -> None:

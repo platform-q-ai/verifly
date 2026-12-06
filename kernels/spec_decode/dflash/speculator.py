@@ -43,6 +43,17 @@ _E22_DFLASH_AUTO_K_STRICT = tuple(
     int(v) for v in _e22_os.environ["E22_DFLASH_AUTO_K_STRICT"].split(",")
 ) if _e22_os.environ.get("E22_DFLASH_AUTO_K_STRICT", "").strip() else ()
 assert all(v >= 1 for v in _E22_DFLASH_AUTO_K_STRICT), _E22_DFLASH_AUTO_K_STRICT
+_E22_AV_MAX_TOTAL_TOKENS = int(_e22_os.environ.get("E22_AV_MAX_TOTAL_TOKENS", "0") or "0")
+_E22_AV_MAX_TOTAL_TOKENS_STRICT = (
+    int(_e22_os.environ["E22_AV_MAX_TOTAL_TOKENS_STRICT"])
+    if _e22_os.environ.get("E22_AV_MAX_TOTAL_TOKENS_STRICT", "").strip()
+    else _E22_AV_MAX_TOTAL_TOKENS
+)
+_E22_GRAPH_CTX_CAP = (
+    max(_E22_AV_MAX_TOTAL_TOKENS, _E22_AV_MAX_TOTAL_TOKENS_STRICT)
+    if (_E22_AV_MAX_TOTAL_TOKENS > 0 and _E22_AV_MAX_TOTAL_TOKENS_STRICT > 0)
+    else 0
+)
 
 
 def _e22_is_strict_active(always_strict: bool) -> bool:
@@ -178,6 +189,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         self._dflash_convs: list[nn.Module] | None = None
         self._dflash_attns: list[nn.Module] | None = None
         self._e22_cu_q_by_block: dict[int, torch.Tensor] = {}
+        self._cur_draft_block_size: int | None = None
 
     def _set_draft_block_size(self, block_size: int) -> None:
         if self._dflash_convs is None:
@@ -202,6 +214,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             for attn in self._dflash_attns:
                 attn._e22_block = block_size
                 attn._e22_cu_q = cu_q
+        self._cur_draft_block_size = block_size
 
     def _k_from_schedule(self, schedule: tuple[int, ...], num_reqs: int) -> int:
         if not schedule:
@@ -273,15 +286,14 @@ class DFlashSpeculator(DraftModelSpeculator):
 
     def capture(self) -> None:
         logger.info("Capturing model for %s speculator...", self._speculator_name)
-        if _E22_DFLASH_AUTO_K or _E22_DFLASH_AUTO_K_STRICT:
-            anchor_add = 0 if self.sample_from_anchor else 1
-            for r in range(1, self.max_num_reqs + 1):
-                for k in self._all_ks_for_batch(r):
-                    q = k + anchor_add
-                    if q not in self._e22_cu_q_by_block:
-                        self._e22_cu_q_by_block[q] = (
-                            torch.arange(0, 1025, dtype=torch.int32, device=self.device) * q
-                        )
+        anchor_add = 0 if self.sample_from_anchor else 1
+        for r in range(1, self.max_num_reqs + 1):
+            for k in self._all_ks_for_batch(r):
+                q = k + anchor_add
+                if q not in self._e22_cu_q_by_block:
+                    self._e22_cu_q_by_block[q] = (
+                        torch.arange(0, 1025, dtype=torch.int32, device=self.device) * q
+                    )
         # Padded sample rows must not scatter into a live request during capture.
         self.sample_indices.zero_()
         self.sample_pos.zero_()
@@ -306,7 +318,12 @@ class DFlashSpeculator(DraftModelSpeculator):
     ) -> None:
         """The FULL graph's context step: combine the staged target hidden
         states, publish the context anchor and store the context K/V."""
-        num_context = self._num_graph_context_tokens(num_reqs)
+        q_per_req: int | None = None
+        if attn_metadata:
+            first_md = next(iter(attn_metadata.values()), None)
+            if first_md is not None and hasattr(first_md, "max_query_len"):
+                q_per_req = int(first_md.max_query_len)
+        num_context = self._num_graph_context_tokens(num_reqs, q_per_req=q_per_req)
         if self._aux_staging is not None:
             self.hidden_states[:num_context].copy_(
                 self.model.combine_hidden_states(self._aux_staging[:num_context])
@@ -327,12 +344,15 @@ class DFlashSpeculator(DraftModelSpeculator):
         aux_hidden_states: list[torch.Tensor] | None,
         num_rejected: torch.Tensor,
         dummy_run: bool,
+        q_per_req: int | None = None,
     ) -> None:
         """Eager work before a FULL replay: stage the inputs _prepare_graph_forward
         reads and store the context rows past the graph's num_context rows."""
         num_reqs = input_batch.num_reqs
         num_target_tokens = input_batch.num_tokens
-        num_context = self._num_graph_context_tokens(num_graph_reqs)
+        num_context = self._num_graph_context_tokens(
+            num_graph_reqs, q_per_req=q_per_req
+        )
         self._store_hidden_states(
             num_target_tokens, last_hidden_states, aux_hidden_states, num_context
         )
@@ -505,7 +525,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
         q_per_req = num_tokens_padded // num_reqs
-        if _E22_DFLASH_AUTO_K or _E22_DFLASH_AUTO_K_STRICT:
+        if self._cur_draft_block_size != q_per_req:
             self._set_draft_block_size(q_per_req)
         last_hidden_states = self._run_model(
             num_tokens_padded,
@@ -538,13 +558,21 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.draft_tokens[:num_reqs, k_active:].zero_()
             self.draft_token_confidence_probs[:num_reqs, k_active:].zero_()
 
-    def _num_graph_context_tokens(self, num_reqs: int) -> int:
-        # Context rows a captured draft step stores: one full verify per request.
-        max_k = max(self._all_ks_for_batch(num_reqs))
-        return min(
-            num_reqs * (max_k + 1),
-            self.max_num_tokens,
-        )
+    def _num_graph_context_tokens(
+        self, num_reqs: int, q_per_req: int | None = None
+    ) -> int:
+        # Context rows a captured draft step stores: sized to this graph's
+        # own q_per_req (and optional global pure-decode cap) so 8s FLy q=4
+        # stays <= 32 instead of spilling to 64 rows.
+        if q_per_req is not None:
+            k_eff = q_per_req - (0 if self.sample_from_anchor else 1)
+            ctx_tokens = num_reqs * (k_eff + 1)
+        else:
+            max_k = max(self._all_ks_for_batch(num_reqs))
+            ctx_tokens = num_reqs * (max_k + 1)
+        if _E22_GRAPH_CTX_CAP > 0:
+            ctx_tokens = min(ctx_tokens, _E22_GRAPH_CTX_CAP)
+        return min(ctx_tokens, self.max_num_tokens)
 
     def _precompute_context_kv(
         self, start: int, end: int, dummy_run: bool = False
@@ -641,7 +669,13 @@ class DFlashSpeculator(DraftModelSpeculator):
             num_reqs = min(num_reqs, dp_sync_state.num_reqs)
         num_target_tokens = input_batch.num_tokens
         k_active = self._active_k_for_batch(num_reqs)
-        q_per_req = self._active_q_for_batch(num_reqs)
+        q_per_req = k_active + (0 if self.sample_from_anchor else 1)
+        if _E22_DFLASH_AUTO_K or _E22_DFLASH_AUTO_K_STRICT:
+            from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
+                set_last_proposed_k,
+            )
+
+            set_last_proposed_k(k_active)
         num_query_tokens = num_reqs * q_per_req
         max_seq_len = input_batch.seq_lens_cpu_upper_bound[:num_reqs].max().item()
         self.draft_max_seq_len = min(max_seq_len + q_per_req, self.max_model_len)
@@ -780,6 +814,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 aux_hidden_states,
                 num_rejected,
                 dummy_run,
+                q_per_req=batch_desc.num_tokens // batch_desc.num_reqs,
             )
         else:
             self._store_hidden_states(

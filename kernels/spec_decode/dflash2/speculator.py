@@ -470,10 +470,46 @@ class DFlash2Speculator(DFlashSpeculator):
             init_logger(__name__).warning("E22_DFLASH_CTX: fused K/V %s, norm %s", *e22_dflash_ctx(model))
         if (_e22_os.environ.get("E22_DFLASH_HEAD4", "0") == "1"  # E22 patch 59: over the FP8 head
                 and getattr(model, "_e22_hot", None) is None and not self.context_kv_only):
-            from vllm.model_executor.models.qwen3_dflash2 import e22_dflash_head4
+            import vllm.model_executor.models.qwen3_dflash2 as _qd2
             from vllm.logger import init_logger
-            init_logger(__name__).warning("E22_DFLASH_HEAD4: 4-bit candidate head, %.3f GB", e22_dflash_head4(
-                model, int(_e22_os.environ.get("E22_DFLASH_HEAD4_G", "128"))))
+            grp = int(_e22_os.environ.get("E22_DFLASH_HEAD4_G", "128"))
+            proc = model.candidate_logits_processor
+            head = model.lm_head
+            weight = head.weight
+            if (weight.dtype == torch.bfloat16 and weight.is_cuda and weight.ndim == 2
+                    and weight.stride(1) == 1 and getattr(head, "tp_size", 1) == 1
+                    and getattr(head, "bias", None) is None
+                    and hasattr(_qd2, "_e22_quantize_w4t") and hasattr(_qd2, "_e22_gemv_w4t_kernel")):
+                n, k = weight.shape
+                packed, scales = _qd2._e22_quantize_w4t(weight.data, grp)
+                bk = 128 if grp <= 128 and k % 128 == 0 else grp
+                torch.cuda.synchronize()
+                torch.cuda.empty_cache()
+                base_head = proc._apply_head
+                w4t_kernel = _qd2._e22_gemv_w4t_kernel
+
+                def _e22_apply_head4_64(lm_head, hidden_states, embedding_bias):
+                    x = hidden_states
+                    m = x.shape[0] if x.dim() == 2 else 0
+                    if (embedding_bias is None and lm_head is head and x.dim() == 2
+                            and x.dtype == torch.bfloat16 and x.stride(-1) == 1
+                            and x.device == packed.device and 0 < m <= 64 and x.shape[1] == k):
+                        y = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+                        mp = 16 if m <= 16 else (32 if m <= 32 else 64)
+                        w4t_kernel[(packed.shape[0],)](
+                            x, packed, scales, y, m, n, k, x.stride(0), y.stride(0),
+                            G=grp, BN=packed.shape[2], BK=bk, MP=mp,
+                            num_warps=2 if m <= 16 else 4, num_stages=3,
+                        )
+                        return y
+                    return base_head(lm_head, hidden_states, embedding_bias)
+
+                proc._apply_head = _e22_apply_head4_64
+                gb = (packed.numel() + 2 * scales.numel()) / 1e9
+                init_logger(__name__).warning("E22_DFLASH_HEAD4: 4-bit candidate head (M<=64), %.3f GB", gb)
+            else:
+                init_logger(__name__).warning("E22_DFLASH_HEAD4: 4-bit candidate head, %.3f GB",
+                                              _qd2.e22_dflash_head4(model, grp))
         if _e22_os.environ.get("E22_DFLASH_CTX_CACHE", "0") == "1":  # E22 patch 60
             model.model._e22_ctx_cache = True
         if _e22_os.environ.get("E22_DFLASH_CONV_NORM", "0") == "1":  # E22 patch 62
@@ -543,7 +579,7 @@ class DFlash2Speculator(DFlashSpeculator):
     ) -> None:
         q_per_req = num_tokens_padded // num_reqs
         k_active = q_per_req - (0 if self.sample_from_anchor else 1)
-        if k_active != self.num_speculative_steps or self._dflash_convs is not None:
+        if self._cur_draft_block_size != q_per_req:
             self._set_draft_block_size(q_per_req)
         model_output = self._run_model(
             num_tokens_padded,

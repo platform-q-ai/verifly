@@ -39,6 +39,7 @@ One-Sided Exact-Anchor Pruning (2x tighter than naive 2-sided pruning, in ONE W4
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 import os
 
@@ -1521,8 +1522,9 @@ class CertW4FP8Head:
         self._zero_fly_ctrl = torch.zeros((32,), dtype=torch.int64, device=self.device)
         self._delta_cache: dict[float, float] = {}
         # Per-shape CUDA graphs for 1-call replay of verify_greedy_spec (eliminates ~15 eager Triton launches!)
-        self._verify_graphs: dict[tuple, tuple] = {}
+        self._verify_graphs: OrderedDict[tuple, tuple] = OrderedDict()
         self._verify_warmup_seen: set[tuple] = set()
+        self._verify_graph_cap = int(os.environ.get("E22_CERT_W4_GRAPH_CAP", "256"))
         self._use_cudagraph = os.environ.get("E22_CERT_W4_GRAPH", "1") == "1"
 
     @property
@@ -2027,16 +2029,23 @@ class CertW4FP8Head:
         ds_len = draft_sampled.shape[0]
 
         use_tree = os.environ.get("E22_DFLASH_TREE", "0") == "1"
+        use_tree_no_fly = False
+        if use_tree:
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import tree_no_fly
+
+            use_tree_no_fly = bool(tree_no_fly())
         if self._use_cudagraph and not torch.cuda.is_current_stream_capturing():
             g_key = (
                 m, ds_len, num_reqs, int(num_speculative_steps), int(fly_window_size),
                 round(float(fly_entropy_threshold), 6), round(float(softcap), 4),
                 bool(round_bf16), bool(track_strict_suppressed), bool(use_tree),
+                use_tree_no_fly,
                 int(ctrl.data_ptr()),
                 draft_sampled.dtype, pos.dtype, cu_num_logits.dtype,
             )
             entry = self._verify_graphs.get(g_key)
             if entry is not None:
+                self._verify_graphs.move_to_end(g_key)
                 g, g_x, g_draft, g_pos, g_cu, out_s, out_n = entry
                 g_x.copy_(x)
                 g_draft.copy_(draft_sampled)
@@ -2045,8 +2054,10 @@ class CertW4FP8Head:
                 g.replay()
                 return out_s.clone(), out_n.clone()
 
-            if g_key in self._verify_warmup_seen and len(self._verify_graphs) < 64:
+            if g_key in self._verify_warmup_seen and self._verify_graph_cap > 0:
                 # Kernels are already JIT-compiled from the 1st eager call -> capture now!
+                if len(self._verify_graphs) >= self._verify_graph_cap:
+                    self._verify_graphs.popitem(last=False)
                 g_x = x.clone()
                 g_draft = draft_sampled.clone()
                 g_pos = pos.clone()
