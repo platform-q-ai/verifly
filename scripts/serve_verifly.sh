@@ -27,6 +27,7 @@ FLY_DRAFT_GAP_TAIL_START="${FLY_DRAFT_GAP_TAIL_START:-5}"
 FLY_STRICT_TOKEN_MASK="${FLY_STRICT_TOKEN_MASK:-1}"
 NUM_SPEC_TOKENS="${NUM_SPEC_TOKENS:-9}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-8}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-344064}"
 AV_THRESHOLDS="${AV_THRESHOLDS:-0.08,0.12,0.18,0.22,0.20,0.20,0.08,0.08}"
 AV_THRESHOLDS_STRICT="${AV_THRESHOLDS_STRICT:-0.06,0.12,0.22,0.28,0.28,0.28,0.08,0.08}"
 DFLASH_AUTO_K="${DFLASH_AUTO_K:-9,9,7,7,5,5,5,5}"
@@ -43,6 +44,8 @@ DFLASH_TREE="${DFLASH_TREE:-1}"
 DFLASH_TREE_TAU="${DFLASH_TREE_TAU:-1.25}"
 DFLASH_TREE_P0_MAX="${DFLASH_TREE_P0_MAX:-1.01}"
 DFLASH_TREE_MAX_BS="${DFLASH_TREE_MAX_BS:-2}"
+DFLASH_TREE_MAX_Q="${DFLASH_TREE_MAX_Q:-10}"
+DFLASH_TREE_MAX_Q_BS2="${DFLASH_TREE_MAX_Q_BS2:-10}"
 DFLASH_TREE_MAX_LEAVES="${DFLASH_TREE_MAX_LEAVES:-2}"
 DFLASH_TREE_NO_FLY="${DFLASH_TREE_NO_FLY:-1}"
 DFLASH_TREE_SPINE="${DFLASH_TREE_SPINE:-0}"
@@ -126,18 +129,19 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -e "E22_AV_MAX_TOTAL_TOKENS=${AV_MAX_TOTAL_TOKENS}" -e "E22_AV_MAX_TOTAL_TOKENS_STRICT=${AV_MAX_TOTAL_TOKENS_STRICT}" \
   -e "E22_DFLASH_TREE=${DFLASH_TREE}" -e "E22_DFLASH_TREE_TAU=${DFLASH_TREE_TAU}" \
   -e "E22_DFLASH_TREE_P0_MAX=${DFLASH_TREE_P0_MAX}" -e "E22_DFLASH_TREE_MAX_BS=${DFLASH_TREE_MAX_BS}" \
+  -e "E22_DFLASH_TREE_MAX_Q=${DFLASH_TREE_MAX_Q}" -e "E22_DFLASH_TREE_MAX_Q_BS2=${DFLASH_TREE_MAX_Q_BS2}" \
   -e "E22_DFLASH_TREE_MAX_LEAVES=${DFLASH_TREE_MAX_LEAVES}" \
   -e "E22_DFLASH_TREE_NO_FLY=${DFLASH_TREE_NO_FLY}" -e "E22_DFLASH_TREE_SPINE=${DFLASH_TREE_SPINE}" \
   -e "E22_DFLASH_TREE_STRICT_ONLY=${DFLASH_TREE_STRICT_ONLY}" \
   -e "E22_AV_GPU_FRESH=${AV_GPU_FRESH}" \
   "$IMAGE" \
   --model /model --served-model-name "$SERVED_MODEL_NAME" --host 0.0.0.0 --port 8000 \
-  --max-model-len 344064 --max-num-seqs "${MAX_NUM_SEQS}" --max-num-batched-tokens 2048 \
+  --max-model-len "${MAX_MODEL_LEN}" --max-num-seqs "${MAX_NUM_SEQS}" --max-num-batched-tokens 2048 \
   --gpu-memory-utilization 0.96 --kv-cache-dtype fp8 --language-model-only --enable-prefix-caching \
   --reasoning-parser inkling --enable-auto-tool-choice --tool-call-parser inkling \
   --default-chat-template-kwargs '{"reasoning_effort":0.99}' \
   --speculative-config "$SPEC_CFG" \
-  --compilation-config '{"custom_ops": ["all", "-silu_and_mul"]}' \
+  --compilation-config '{"custom_ops": ["all", "-silu_and_mul"], "prefill_cudagraph_capture_token_sizes": [1, 2, 4, 8, 10, 12, 14, 16, 20, 24, 28, 32], "decode_cudagraph_capture_request_sizes": [1, 2, 4, 8], "max_decode_cudagraph_capture_tokens": 32}' \
   --kernel-config '{"ir_op_priority": {"rms_norm": ["native"], "fused_add_rms_norm": ["native"], "rotary_embedding": ["native"], "rotary_embedding_query_only": ["native"]}}' \
   "${EXTRA_VLLM_ARGS[@]}" >/dev/null
 

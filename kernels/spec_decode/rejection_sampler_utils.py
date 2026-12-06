@@ -935,9 +935,9 @@ def _tree_rejection_kernel(
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
     FLY_WINDOW_SIZE: tl.constexpr,
     TREE_NO_FLY: tl.constexpr = True,
-    MAX_Q: tl.constexpr = 10,
+    MAX_Q: tl.constexpr = 16,
 ):
-    """Exact Q<=10 Tree Verification rejection sampler (greedy Strict KL=0.00 + Dynamic FLy).
+    """Exact Q<=16 Tree Verification rejection sampler (greedy Strict KL=0.00 + Dynamic FLy).
 
     Runs only for requests with batch_active[req_idx] != 0 and temp == 0.0; other
     requests leave _rejection_kernel's output untouched and set needs_compact = 0.

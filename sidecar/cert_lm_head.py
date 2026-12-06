@@ -842,7 +842,7 @@ def _e22_cert_mark_fly_mismatches_kernel(
     FLY_W: tl.constexpr,
     USE_TREE: tl.constexpr = False,
     TREE_NO_FLY: tl.constexpr = True,
-    MAX_Q: tl.constexpr = 10,
+    MAX_Q: tl.constexpr = 16,
 ):
     """Single-CTA kernel marking ONLY reachable uncertified mismatched draft rows."""
     for r in range(M):
@@ -1353,11 +1353,11 @@ def _e22_cert_greedy_tree_reject_kernel(
     FLY_WINDOW_SIZE: tl.constexpr,
     TRACK_STRICT_SUPPRESSED: tl.constexpr = False,
     TREE_NO_FLY: tl.constexpr = True,
-    MAX_Q: tl.constexpr = 10,
+    MAX_Q: tl.constexpr = 16,
     USE_DRAFT_GAP: tl.constexpr = False,
     GAP_TAIL_START: tl.constexpr = 5,
 ):
-    """Exact Q<=10 Tree Verification greedy + windowed Dynamic FLy rejection kernel."""
+    """Exact Q<=16 Tree Verification greedy + windowed Dynamic FLy rejection kernel."""
     req_idx = tl.program_id(0).to(tl.int64)
     start_idx = tl.load(CU_NUM_LOGITS + req_idx).to(tl.int64)
     end_idx = tl.load(CU_NUM_LOGITS + req_idx + 1).to(tl.int64)

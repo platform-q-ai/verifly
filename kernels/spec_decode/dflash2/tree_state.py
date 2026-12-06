@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 Platform Q.ai
-"""Device-side metadata and winning-branch cache compaction for DFlash-2 Q<=10 Tree Verification.
+"""Device-side metadata and winning-branch cache compaction for DFlash-2 Q<=16 Tree Verification.
 
 Keeps fixed-address CUDA buffers (100% CUDAGraph-safe) describing the active
-best-first draft tree per request (Q <= 10, max 9 draft nodes + 1 root anchor):
+best-first draft tree per request (Q <= 16, max 15 draft nodes + 1 root anchor):
   - `req_*` buffers: persistent per-request-slot state written by `_tree_build_kernel`
     in `dflash2/speculator.py` during `propose()`.
   - `batch_*` buffers: active step state populated right before target forward in
@@ -30,10 +30,10 @@ import torch
 from vllm.triton_utils import tl, triton
 
 MAX_TREE_REQS = 512
-MAX_TREE_Q = 10  # 1 root anchor + up to 9 draft nodes (rows = Q*3 <= 30 <= 32 -> BLOCK_N=128)
+MAX_TREE_Q = 16  # 1 root anchor + up to 15 draft nodes (fits 16-lane Triton vectors & int32 anc_mask)
 MAX_TREE_LAG = 4  # Inkling-2 ShortConv window W = 4
 MAX_TREE_LEAVES = 4  # Max root-to-leaf paths for 0-ULP leaf-remapped last-block attention
-MAX_TREE_POS_DELTA = 80  # Max pure-decode tokens (8 reqs x Q=10) for tree tau adjustment
+MAX_TREE_POS_DELTA = 128  # Max pure-decode tokens (up to 8 reqs x Q=16) for tree tau adjustment
 
 
 def tree_enabled() -> bool:
@@ -50,6 +50,28 @@ def tree_p0_max() -> float:
 
 def tree_max_bs() -> int:
     return int(os.environ.get("E22_DFLASH_TREE_MAX_BS", "2"))
+
+
+def tree_max_q() -> int:
+    v = int(os.environ.get("E22_DFLASH_TREE_MAX_Q", "10"))
+    return min(max(v, 2), MAX_TREE_Q)
+
+
+def tree_max_q_bs2() -> int:
+    v = int(os.environ.get("E22_DFLASH_TREE_MAX_Q_BS2", "10"))
+    return min(max(v, 2), tree_max_q())
+
+
+def tree_max_q_for_bs(num_reqs: int) -> int:
+    return tree_max_q() if num_reqs <= 1 else tree_max_q_bs2()
+
+
+def tree_max_batch_tokens() -> int:
+    max_bs = tree_max_bs()
+    q1 = tree_max_q()
+    if max_bs <= 1:
+        return q1
+    return max(q1, max_bs * tree_max_q_bs2())
 
 
 def tree_no_fly() -> bool:
@@ -171,7 +193,8 @@ def _prepare_batch_tree_kernel(
             q_start = tl.load(query_start_loc_ptr + r)
             tok_pos = q_start + q_offs
             delta_mask = q_mask & (q_offs <= admitted) & (tok_pos >= 0) & (tok_pos < MAX_POS_DELTA)
-            tl.store(batch_pos_delta_ptr + tok_pos, d - q_offs, mask=delta_mask)
+            valid_node = (q_offs == 0) | (p >= 0)
+            tl.store(batch_pos_delta_ptr + tok_pos, tl.where(valid_node, d - q_offs, 0), mask=delta_mask)
     else:
         tl.store(batch_num_leaves_ptr + r, 0)
         tl.store(batch_max_depth_ptr + r, 0)
@@ -288,7 +311,7 @@ def _compact_aux_batch_kernel(
 
 
 class DFlashTreeState:
-    """Fixed-address device buffers for Q<=10 Best-First Tree Verification."""
+    """Fixed-address device buffers for Q<=16 Best-First Tree Verification."""
 
     def __init__(self, device: torch.device, max_reqs: int = MAX_TREE_REQS):
         self.device = device

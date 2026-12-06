@@ -527,7 +527,7 @@ def install_pass3_hook() -> None:
         tau_pos = positions
         if (
             os.environ.get("E22_DFLASH_TREE", "0") == "1"
-            and num_tokens <= 80
+            and num_tokens <= 128
             and self.config.log_scaling_n_floor is not None
         ):
             from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
