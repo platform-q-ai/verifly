@@ -139,8 +139,9 @@ def _get_triton_kernels() -> tuple[Any, Any] | None:
     @triton.jit
     def _pass3_tail_fused_kernel(
         Part_b3, Part_fin, LnW, LnB, W2T, B2, W3, B3_scalar, Out, Pos, RiskBuf,
+        FlyCtrl, AutoBrakeCfg,
         M, MAX_POS, MP: tl.constexpr, NK: tl.constexpr,
-        WRITE_OUT: tl.constexpr, SCATTER_BUF: tl.constexpr,
+        WRITE_OUT: tl.constexpr, SCATTER_BUF: tl.constexpr, CHECK_AB: tl.constexpr,
     ):
         row = tl.program_id(0)
         if row >= M:
@@ -169,6 +170,15 @@ def _get_triton_kernels() -> tuple[Any, Any] | None:
             p = tl.load(Pos + row).to(tl.int64)
             if (p >= 0) & (p < MAX_POS):
                 tl.store(RiskBuf + p, risk)
+        if CHECK_AB and is_ok:
+            ab_thresh = tl.load(AutoBrakeCfg + 0)
+            if (ab_thresh <= 1.0) & (risk >= ab_thresh):
+                p_ab = tl.load(Pos + row).to(tl.int64)
+                if (p_ab >= 0) & (p_ab < MAX_POS):
+                    ab_toks = tl.load(AutoBrakeCfg + 1).to(tl.int64)
+                    p_end = tl.minimum(p_ab + ab_toks, MAX_POS)
+                    tl.atomic_max(FlyCtrl + 1, p_end)
+                    tl.atomic_add(FlyCtrl + 18, 1)
 
     _TRITON_KERNELS = (_pass3_proj_splitk_kernel, _pass3_tail_fused_kernel)
     return _TRITON_KERNELS
@@ -251,8 +261,10 @@ class _Pass3Scorer(nn.Module):
         positions: torch.Tensor | None = None,
         risk_buf: torch.Tensor | None = None,
         return_risks: bool = True,
+        fly_ctrl: torch.Tensor | None = None,
+        auto_brake_cfg: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
-        """Fuse centered Final projection + LayerNorm + GELU + Linear2 + GELU + Linear3 + sigmoid + NaN-safe risk scatter."""
+        """Fuse centered Final projection + LayerNorm + GELU + Linear2 + GELU + Linear3 + sigmoid + NaN-safe risk scatter + optional GPU auto-brake."""
         if h_b3.ndim == 3 and self._triton_kernels is not None:
             m = fin.shape[0]
             nk, mp = h_b3.shape[0], h_b3.shape[1]
@@ -264,15 +276,19 @@ class _Pass3Scorer(nn.Module):
                 num_warps=4, num_stages=3,
             )
             scatter = positions is not None and risk_buf is not None
+            check_ab = scatter and fly_ctrl is not None and auto_brake_cfg is not None
             out = torch.empty((m,), device=fin.device, dtype=torch.float32) if return_risks else self.b2_f32
             pos_ptr = positions if scatter else self.b2_f32
             buf_ptr = risk_buf if scatter else self.b2_f32
+            fc_ptr = fly_ctrl if check_ab else self.b2_f32
+            ab_ptr = auto_brake_cfg if check_ab else self.b2_f32
             self._triton_kernels[1][(m,)](
                 h_b3, part_fin,
                 self.ln_w_f32, self.ln_b_f32, self.w2_t_f32, self.b2_f32,
                 self.w3_f32, self.b3_scalar, out, pos_ptr, buf_ptr,
+                fc_ptr, ab_ptr,
                 m, _MAX_POS, MP=mp, NK=nk,
-                WRITE_OUT=return_risks, SCATTER_BUF=scatter, num_warps=4,
+                WRITE_OUT=return_risks, SCATTER_BUF=scatter, CHECK_AB=check_ab, num_warps=4,
             )
             return out if return_risks else None
         h1 = torch.addmm(h_b3, fin.to(torch.bfloat16) - self.mean_fin, self.w1_fin_t)
@@ -400,13 +416,22 @@ def _start_http_sidecar(port: int) -> None:
                     self._send_json(503, {"error": "auto_brake_cfg not initialized"})
                     return
                 thresh = float(data.get("thresh", float(cfg[0].item())))
-                tokens = int(data.get("tokens", int(cfg[1].item())))
-                cfg[0] = thresh
-                cfg[1] = float(max(0, tokens))
+                tokens = max(0, int(data.get("tokens", int(cfg[1].item()))))
+                with _STATE_LOCK:
+                    pair = torch.tensor([thresh, float(tokens)], dtype=torch.float32, device=cfg.device)
+                    if cfg.is_cuda:
+                        if _CTRL_STREAM is None:
+                            _CTRL_STREAM = torch.cuda.Stream(device=cfg.device)
+                        with torch.cuda.stream(_CTRL_STREAM):
+                            cfg[0:2].copy_(pair, non_blocking=True)
+                        _CTRL_STREAM.synchronize()
+                    else:
+                        cfg[0:2].copy_(pair)
                 self._send_json(200, {
                     "ok": True,
                     "auto_brake_thresh": thresh,
-                    "auto_brake_tokens": max(0, tokens),
+                    "auto_brake_tokens": tokens,
+                    "auto_brake_in_graph": _AUTO_BRAKE_ENABLED,
                 })
                 return
 
@@ -468,7 +493,9 @@ def install_pass3_hook() -> None:
         _SCORER = _Pass3Scorer(ckpt_path, device=device)
         _RISK_BUF = torch.zeros(_MAX_POS, dtype=torch.float32, device=device)
         _FLY_CTRL = get_fly_ctrl_tensor(device)
-        _AUTO_BRAKE_ENABLED = auto_thresh <= 1.0
+        # Auto-brake check is fused directly into _pass3_tail_fused_kernel (0 extra launches),
+        # so runtime POST /fly_auto_brake always works inside captured CUDA graphs.
+        _AUTO_BRAKE_ENABLED = True
         _AUTO_BRAKE_CFG = torch.tensor(
             [auto_thresh, float(auto_tokens)], dtype=torch.float32, device=device
         )
@@ -598,24 +625,18 @@ def install_pass3_hook() -> None:
         assert inputs is not None
         out = inputs[0]
 
-        # Score [B3, Final] purely on GPU (folded BF16 Tensor Cores + fused NaN-safe risk scatter, 100% CUDA-graph safe)
+        # Score [B3, Final] purely on GPU (folded BF16 Tensor Cores + fused NaN-safe risk scatter
+        # + fused runtime-toggleable GPU auto-brake, 0 extra launches, 100% CUDA-graph safe)
         if h_b3 is not None and _SCORER is not None and _RISK_BUF is not None:
-            need_ab = _AUTO_BRAKE_ENABLED and _FLY_CTRL is not None and _AUTO_BRAKE_CFG is not None
-            risks = _SCORER.finish(h_b3, out, positions=positions, risk_buf=_RISK_BUF, return_risks=need_ab)
-            # Optional zero-sync GPU auto-brake (skipped completely in CUDA graph when
-            # PASS3_AUTO_BRAKE_THRESH > 1.0, saving ~10 dead GPU launches per decode step!)
-            if need_ab and risks is not None:
-                valid_pos = positions.to(dtype=torch.long).clamp(0, _MAX_POS - 1)
-                spike = risks.max() >= _AUTO_BRAKE_CFG[0]
-                p_min = valid_pos.min()
-                p_end = valid_pos.max() + _AUTO_BRAKE_CFG[1].to(torch.int64)
-                cur_s, cur_e = _FLY_CTRL[_IDX_START], _FLY_CTRL[_IDX_UNTIL]
-                active = cur_e > p_min
-                new_s = torch.where(spike, torch.where(active, torch.minimum(cur_s, p_min), p_min), cur_s)
-                new_e = torch.where(spike, torch.where(active, torch.maximum(cur_e, p_end), p_end), cur_e)
-                _FLY_CTRL[_IDX_START].copy_(new_s)
-                _FLY_CTRL[_IDX_UNTIL].copy_(new_e)
-                _FLY_CTRL[_IDX_AUTO_BRAKE].add_(spike.to(torch.int64))
+            _SCORER.finish(
+                h_b3,
+                out,
+                positions=positions,
+                risk_buf=_RISK_BUF,
+                return_risks=False,
+                fly_ctrl=_FLY_CTRL,
+                auto_brake_cfg=_AUTO_BRAKE_CFG,
+            )
 
         if self.aux_hidden_state_layers:
             if sink is not None:
