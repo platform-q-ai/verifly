@@ -40,8 +40,10 @@ One-Sided Exact-Anchor Pruning (2x tighter than naive 2-sided pruning, in ONE W4
 from __future__ import annotations
 
 from collections import OrderedDict
+import json
 import math
 import os
+import re
 
 import numpy as _e22_np
 import torch
@@ -1164,15 +1166,109 @@ def _e22_cert_final_fly_entropy_kernel(
 
 
 @triton.jit
+def _e22_cert_draft_gap_kernel(
+    X, W_FP8, S_FP8, TOP1_IDS, TOP1_VALS, DRAFT_SAMPLED, STRICT_MASK, OUT_GAP,
+    DS_LEN, VOCAB, K, SX, SW,
+    SOFTCAP: tl.constexpr,
+    SC_INV: tl.constexpr,
+    ROUND_BF16: tl.constexpr,
+    HAS_STRICT_MASK: tl.constexpr,
+    BK: tl.constexpr = 256,
+):
+    """Exact target-draft logit gap `g1 - y_FP8(draft_tok)` evaluated ONLY on mismatched rows.
+
+    Replaces the 9-kernel Tier-2/Case-4 top-3 entropy path when `E22_FLY_DRAFT_GAP > 0`:
+      - Matched / invalid / bonus rows exit immediately (`OUT_GAP = -1.0`).
+      - Protected operator/digit/boolean `top1_id` tokens (via L1-resident `STRICT_MASK`)
+        emit `OUT_GAP = 1e9` so FLy can never defer across critical logic/math tokens.
+      - Mismatched rows compute ONE exact FP8 dot product `<X[row], W_FP8[draft_tok]>` (~1.5 us)
+        and write `max(g1 - y_draft, 0.0)`, directly bounding `p_target(draft) / p_target(top1)`.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    if row + 1 >= DS_LEN:
+        tl.store(OUT_GAP + row, -1.0)
+        return
+    draft_tok = tl.load(DRAFT_SAMPLED + row + 1).to(tl.int64)
+    top1_id = tl.load(TOP1_IDS + row)
+    if (draft_tok < 0) or (draft_tok >= VOCAB) or (draft_tok == top1_id):
+        tl.store(OUT_GAP + row, -1.0)
+        return
+    if HAS_STRICT_MASK:
+        if (top1_id >= 0) and (top1_id < VOCAB):
+            if tl.load(STRICT_MASK + top1_id) != 0:
+                tl.store(OUT_GAP + row, 1e9)
+                return
+
+    acc = tl.zeros((BK,), tl.float32)
+    x_base = X + row * SX
+    w_base = W_FP8 + draft_tok * SW
+    for k0 in range(0, K, BK):
+        ks = k0 + tl.arange(0, BK)
+        km = ks < K
+        xv = tl.load(x_base + ks, mask=km, other=0.0).to(tl.float32)
+        wv = (
+            tl.load(w_base + ks, mask=km, other=0)
+            .to(tl.float8e4nv, bitcast=True)
+            .to(tl.bfloat16)
+            .to(tl.float32)
+        )
+        acc += xv * wv
+    y = tl.sum(acc, axis=0) * tl.load(S_FP8 + draft_tok)
+    if SOFTCAP > 0.0:
+        if ROUND_BF16:
+            sc = y.to(tl.bfloat16).to(tl.float32) * SC_INV
+            sc = _e22_libdevice.tanh(sc.to(tl.bfloat16).to(tl.float32))
+            y = (sc.to(tl.bfloat16).to(tl.float32) * SOFTCAP).to(tl.bfloat16).to(tl.float32)
+        else:
+            y = _e22_libdevice.tanh(y * SC_INV) * SOFTCAP
+    elif ROUND_BF16:
+        y = y.to(tl.bfloat16).to(tl.float32)
+
+    g1 = tl.load(TOP1_VALS + row)
+    gap = tl.maximum(g1 - y, 0.0)
+    tl.store(OUT_GAP + row, gap)
+
+
+def _build_strict_token_mask(vocab: int, device: torch.device) -> torch.Tensor | None:
+    """Build [vocab] uint8 mask protecting critical operators, digits, and booleans from FLy deferral."""
+    tok_path = os.environ.get("E22_TOKENIZER_JSON", "/model/tokenizer.json")
+    if not os.path.isfile(tok_path):
+        return None
+    try:
+        with open(tok_path, encoding="utf-8") as f:
+            data = json.load(f)
+        tok_vocab = data.get("model", {}).get("vocab", {})
+        if not isinstance(tok_vocab, dict) or not tok_vocab:
+            return None
+        pat = re.compile(
+            r"^[\s\u0120\u2581]*(?:<=|>=|==|!=|<>|<|>|\+|-|\*|//|/|%|\^|&|\||\d+|True|False|None|true|false|null|and|or|not)$"
+        )
+        mask_np = _e22_np.zeros((vocab,), dtype=_e22_np.uint8)
+        hits = 0
+        for tok, tid in tok_vocab.items():
+            if isinstance(tid, int) and 0 <= tid < vocab and pat.match(tok):
+                mask_np[tid] = 1
+                hits += 1
+        if hits == 0:
+            return None
+        return torch.from_numpy(mask_np).to(device=device)
+    except Exception:
+        return None
+
+
+@triton.jit
 def _e22_cert_greedy_reject_kernel(
     SAMPLED, SAMPLED_STRIDE, NUM_SAMPLED,
     TOP1_IDS, DRAFT_SAMPLED, POS, CU_NUM_LOGITS,
     FLY_ENTROPY, FLY_CTRL,
     VOCAB, FLY_ENTROPY_THRESH,
+    GAP_TAIL_THRESH,
     FLY_WINDOW_SIZE: tl.constexpr,
     TRACK_STRICT_SUPPRESSED: tl.constexpr = False,
+    USE_DRAFT_GAP: tl.constexpr = False,
+    GAP_TAIL_START: tl.constexpr = 5,
 ):
-    """Exact greedy + windowed Dynamic FLy rejection kernel consuming certified top1_ids & fly_entropy."""
+    """Exact greedy + windowed Dynamic FLy rejection kernel consuming certified top1_ids & fly_entropy/draft_gap."""
     req_idx = tl.program_id(0).to(tl.int64)
     start_idx = tl.load(CU_NUM_LOGITS + req_idx)
     end_idx = tl.load(CU_NUM_LOGITS + req_idx + 1)
@@ -1201,15 +1297,20 @@ def _e22_cert_greedy_reject_kernel(
                     accepted_length = (i + 1).to(tl.int64)
                 else:
                     rejected_argmax = target_argmax
-                    entropy = tl.load(FLY_ENTROPY + logit_idx)
+                    metric = tl.load(FLY_ENTROPY + logit_idx)
                     pos_v = tl.load(POS + logit_idx)
                     strict_start = tl.load(FLY_CTRL + 0)
                     strict_until = tl.load(FLY_CTRL + 1)
                     in_strict = (pos_v >= strict_start) & (pos_v < strict_until)
+                    if USE_DRAFT_GAP:
+                        lim = tl.where(i >= GAP_TAIL_START, GAP_TAIL_THRESH, FLY_ENTROPY_THRESH)
+                        metric_ok = (metric >= 0.0) & (metric <= lim)
+                    else:
+                        metric_ok = metric >= FLY_ENTROPY_THRESH
                     want_defer = (
                         is_valid
                         and (i + FLY_WINDOW_SIZE < num_draft_tokens)
-                        and (entropy >= FLY_ENTROPY_THRESH)
+                        and metric_ok
                     )
                     verifying = want_defer and (not in_strict)
                     if want_defer:
@@ -1246,10 +1347,13 @@ def _e22_cert_greedy_tree_reject_kernel(
     FLY_ENTROPY, FLY_CTRL,
     BATCH_ACTIVE, BATCH_PARENT, WIN_PATH, WIN_LEN, NEEDS_COMPACT,
     VOCAB, FLY_ENTROPY_THRESH,
+    GAP_TAIL_THRESH,
     FLY_WINDOW_SIZE: tl.constexpr,
     TRACK_STRICT_SUPPRESSED: tl.constexpr = False,
     TREE_NO_FLY: tl.constexpr = True,
     MAX_Q: tl.constexpr = 10,
+    USE_DRAFT_GAP: tl.constexpr = False,
+    GAP_TAIL_START: tl.constexpr = 5,
 ):
     """Exact Q<=10 Tree Verification greedy + windowed Dynamic FLy rejection kernel."""
     req_idx = tl.program_id(0).to(tl.int64)
@@ -1282,15 +1386,20 @@ def _e22_cert_greedy_tree_reject_kernel(
                         accepted_length = (i + 1).to(tl.int64)
                     else:
                         rejected_argmax = target_argmax
-                        entropy = tl.load(FLY_ENTROPY + logit_idx)
+                        metric = tl.load(FLY_ENTROPY + logit_idx)
                         pos_v = tl.load(POS + logit_idx)
                         strict_start = tl.load(FLY_CTRL + 0)
                         strict_until = tl.load(FLY_CTRL + 1)
                         in_strict = (pos_v >= strict_start) & (pos_v < strict_until)
+                        if USE_DRAFT_GAP:
+                            lim = tl.where(i >= GAP_TAIL_START, GAP_TAIL_THRESH, FLY_ENTROPY_THRESH)
+                            metric_ok = (metric >= 0.0) & (metric <= lim)
+                        else:
+                            metric_ok = metric >= FLY_ENTROPY_THRESH
                         want_defer = (
                             is_valid
                             and (i + FLY_WINDOW_SIZE < num_draft_tokens)
-                            and (entropy >= FLY_ENTROPY_THRESH)
+                            and metric_ok
                         )
                         verifying = want_defer and (not in_strict)
                         if want_defer:
@@ -1526,6 +1635,21 @@ class CertW4FP8Head:
         self._verify_warmup_seen: set[tuple] = set()
         self._verify_graph_cap = int(os.environ.get("E22_CERT_W4_GRAPH_CAP", "256"))
         self._use_cudagraph = os.environ.get("E22_CERT_W4_GRAPH", "1") == "1"
+        # Draft-Logit-Gap FLy gate (`g1 - y_FP8(draft) <= delta`): deletes 9 Tier-2/Case-4 kernels,
+        # unlocks M <= 32 for 4s/8s FLy, and prevents deferring low-probability wrong tokens.
+        self._draft_gap_thresh = float(os.environ.get("E22_FLY_DRAFT_GAP", "0.0") or "0.0")
+        self._use_draft_gap = self._draft_gap_thresh > 0.0
+        self._draft_gap_tail = float(
+            os.environ.get("E22_FLY_DRAFT_GAP_TAIL", str(self._draft_gap_thresh))
+            or str(self._draft_gap_thresh)
+        )
+        self._draft_gap_tail_start = int(os.environ.get("E22_FLY_DRAFT_GAP_TAIL_START", "5") or "5")
+        use_strict_mask = os.environ.get("E22_FLY_STRICT_TOKEN_MASK", "1") == "1"
+        self._strict_token_mask = (
+            _build_strict_token_mask(self.vocab, self.device)
+            if (self._use_draft_gap and use_strict_mask)
+            else None
+        )
 
     @property
     def extra_vram_bytes(self) -> int:
@@ -1844,13 +1968,25 @@ class CertW4FP8Head:
             CHUNK=256, num_warps=4,
         )
 
-        # Tier 1: sparse FP8 over ~2,800 surviving rows (K_OUT=1 for W=0, K_OUT=4 for W>0 to certify FLy!)
+        # Tier 1: sparse FP8 over ~2,800 surviving rows (K_OUT=1 for W=0 or Draft-Logit-Gap FLy;
+        # K_OUT=4 + Tier-2/Case-4 only for legacy H_3 entropy FLy).
+        use_tree = os.environ.get("E22_DFLASH_TREE", "0") == "1"
+        use_tree_no_fly = True
+        if use_tree:
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import tree_no_fly
+
+            use_tree_no_fly = bool(tree_no_fly())
+        use_draft_gap = (
+            fly_window_size > 0
+            and self._use_draft_gap
+            and (not use_tree or use_tree_no_fly)
+        )
         _e22_cert_filter_subs_kernel[(triton.cdiv(self.num_subs, block_s),)](
             self._sub_ub, self._l_exact, self._cand_subs, self._n_cand,
             m, self.num_subs, self.max_cand_subs,
             BLOCK_S=block_s, num_warps=4,
         )
-        if fly_window_size > 0:
+        if fly_window_size > 0 and not use_draft_gap:
             sp_p2_k4 = self._p2_ctas * 4
             _e22_cert_sparse_fp8_kernel[(self._p2_ctas,)](
                 x, self.codes_fp8, self.scale_fp8, self._cand_subs, self._n_cand, self._p2_top_k4,
@@ -1966,13 +2102,24 @@ class CertW4FP8Head:
                 self._p2_top_k1, self._top1_ids, self._top1_vals,
                 self._p2_ctas, self._p2_ctas, CHUNK=256, ROUND_BF16=round_bf16, num_warps=4,
             )
+            if use_draft_gap:
+                has_sm = self._strict_token_mask is not None
+                sm_ptr = self._strict_token_mask if has_sm else self._zero_fly_ctrl
+                _e22_cert_draft_gap_kernel[(m,)](
+                    x, self.codes_fp8, self.scale_fp8,
+                    self._top1_ids, self._top1_vals, draft_sampled, sm_ptr, self._fly_entropy,
+                    draft_sampled.shape[0], self.vocab, k, x.stride(0), self.codes_fp8.stride(0),
+                    SOFTCAP=float(softcap), SC_INV=sc_inv, ROUND_BF16=round_bf16,
+                    HAS_STRICT_MASK=has_sm, BK=256, num_warps=4,
+                )
 
         # Stage 5: Exact greedy + windowed Dynamic FLy rejection kernel (linear or Q<=10 Tree)
-        if os.environ.get("E22_DFLASH_TREE", "0") == "1":
+        eff_thresh = float(self._draft_gap_thresh if use_draft_gap else fly_entropy_threshold)
+        eff_tail = float(self._draft_gap_tail if use_draft_gap else fly_entropy_threshold)
+        if use_tree:
             from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
                 MAX_TREE_Q,
                 get_tree_state,
-                tree_no_fly,
             )
 
             _ts = get_tree_state(self.device)
@@ -1981,11 +2128,13 @@ class CertW4FP8Head:
                 self._top1_ids, draft_sampled, pos, cu_num_logits,
                 self._fly_entropy, ctrl,
                 _ts.batch_active, _ts.batch_parent, _ts.win_path, _ts.win_len, _ts.needs_compact,
-                self.vocab, float(fly_entropy_threshold),
+                self.vocab, eff_thresh, eff_tail,
                 FLY_WINDOW_SIZE=fly_window_size,
                 TRACK_STRICT_SUPPRESSED=track_strict_suppressed,
-                TREE_NO_FLY=tree_no_fly(),
+                TREE_NO_FLY=use_tree_no_fly,
                 MAX_Q=MAX_TREE_Q,
+                USE_DRAFT_GAP=use_draft_gap,
+                GAP_TAIL_START=self._draft_gap_tail_start,
                 num_warps=1,
             )
             _ts.clear_batch()
@@ -1994,9 +2143,11 @@ class CertW4FP8Head:
                 sampled, sampled.stride(0), num_sampled,
                 self._top1_ids, draft_sampled, pos, cu_num_logits,
                 self._fly_entropy, ctrl,
-                self.vocab, float(fly_entropy_threshold),
+                self.vocab, eff_thresh, eff_tail,
                 FLY_WINDOW_SIZE=fly_window_size,
                 TRACK_STRICT_SUPPRESSED=track_strict_suppressed,
+                USE_DRAFT_GAP=use_draft_gap,
+                GAP_TAIL_START=self._draft_gap_tail_start,
                 num_warps=1,
             )
 
@@ -2040,6 +2191,8 @@ class CertW4FP8Head:
                 round(float(fly_entropy_threshold), 6), round(float(softcap), 4),
                 bool(round_bf16), bool(track_strict_suppressed), bool(use_tree),
                 use_tree_no_fly,
+                bool(self._use_draft_gap), round(self._draft_gap_thresh, 4),
+                round(self._draft_gap_tail, 4), int(self._draft_gap_tail_start),
                 int(ctrl.data_ptr()),
                 draft_sampled.dtype, pos.dtype, cu_num_logits.dtype,
             )
@@ -2213,10 +2366,12 @@ def e22_build_cert_lm_head(target_model, draft_model=None, mode: str | None = No
         cert_head.extra_vram_bytes
         + (0 if reused else (w4_packed.numel() + 2 * w4_scales.numel()))
     ) / 1e6
+    sm_cnt = int(cert_head._strict_token_mask.sum().item()) if cert_head._strict_token_mask is not None else 0
     print(
         f"[cert-w4-head] Ready: mode={chosen_mode}, vocab={vocab}, reused_w4t={reused}, "
         f"extra_vram={total_mb:.2f} MB, softcap={cert_head._softcap}, "
-        f"round_bf16={cert_head._round_bf16}",
+        f"round_bf16={cert_head._round_bf16}, draft_gap={cert_head._draft_gap_thresh}/{cert_head._draft_gap_tail}@{cert_head._draft_gap_tail_start}, "
+        f"strict_mask={sm_cnt}",
         flush=True,
     )
     return cert_head
@@ -2265,7 +2420,9 @@ def _install_sample_hook() -> None:
             and input_batch.num_draft_tokens > 0
             and self.rejection_sampler is not None
             and self.sampler is not None
-            and 0 < input_batch.logits_indices.shape[0] <= (cert_head._max_m if eff_fly_w == 0 else min(16, cert_head._max_m))
+            and 0 < input_batch.logits_indices.shape[0] <= (
+                cert_head._max_m if (eff_fly_w == 0 or cert_head._use_draft_gap) else min(16, cert_head._max_m)
+            )
         ):
             smp = self.sampler
             rej = self.rejection_sampler
