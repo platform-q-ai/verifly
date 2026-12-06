@@ -18,6 +18,10 @@ assert _E22_ROUTE_TILES in ("0", "1"), f"E22_ROUTE_TILES must be 0 or 1, got {_E
 _E22_ROUTE_TILES = _E22_ROUTE_TILES == "1"
 
 _E22_AV_GPU_FRESH = __import__("os").environ.get("E22_AV_GPU_FRESH", "0") == "1"
+_E22_ROUTE_CUDA_M32 = __import__("os").environ.get("E22_ROUTE_CUDA_M32", "0")
+assert _E22_ROUTE_CUDA_M32 in ("0", "1", "all", "3k", "all_3k"), (
+    f"E22_ROUTE_CUDA_M32 must be 0, 1, all, 3k, or all_3k, got {_E22_ROUTE_CUDA_M32!r}"
+)
 _E22_ACTIVE_TOKENS_BUF: dict[int, torch.Tensor] = {}
 
 
@@ -966,6 +970,44 @@ def route(
     head = 1 << (hidden.bit_length() - 1)
     tail = hidden - head
     assert tail & (tail - 1) == 0 and (tail == 0 or tail >= 32)
+    if (
+        _E22_ROUTE_CUDA_M32 != "0"
+        and nvfp4
+        and 0 < tokens <= 32
+        and topk == 8
+        and (
+            _E22_ROUTE_CUDA_M32 in ("all", "all_3k", "all_2k")
+            or tokens > FUSED_ROUTING_MAX_TOKENS
+        )
+    ):
+        from .route_sm120_cuda import route_cuda_nvfp4
+
+        active_toks = get_active_tokens_buf(device) if _E22_AV_GPU_FRESH else None
+        cuda_mode = "2k" if _E22_ROUTE_CUDA_M32 in ("2k", "all_2k") else "3k"
+        if route_cuda_nvfp4(
+            x,
+            gate_weight,
+            bias,
+            expert_bounds,
+            is_padding,
+            active_toks,
+            weight_amax,
+            weight_denominator,
+            src2dst,
+            gammas,
+            routed,
+            tiles,
+            quantized[0],
+            quantized[1],
+            quantized[2],
+            route_scale,
+            num_local,
+            plan.tile,
+            plan.max_ctas,
+            mode=cuda_mode,
+            use_pdl=True,
+        ):
+            return outputs, quantized
     if tokens <= FUSED_ROUTING_MAX_TOKENS:
         assert plan.tile >= tokens
         groups = triton.cdiv(hidden, 1024)
