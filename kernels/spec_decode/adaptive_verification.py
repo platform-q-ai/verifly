@@ -34,14 +34,36 @@ assert 0 <= _E22_MIN <= 16, _E22_MIN
 _E22_THRESHOLDS = tuple(float(v) for v in _e22_os.environ["E22_AV_THRESHOLDS"].split(",")) if (
     _e22_os.environ.get("E22_AV_THRESHOLDS", "").strip()) else ()
 assert all(0.0 <= v <= 1.0 for v in _E22_THRESHOLDS), _E22_THRESHOLDS  # E22 patch 61
+_E22_THRESHOLDS_STRICT = tuple(float(v) for v in _e22_os.environ["E22_AV_THRESHOLDS_STRICT"].split(",")) if (
+    _e22_os.environ.get("E22_AV_THRESHOLDS_STRICT", "").strip()) else ()
+assert all(0.0 <= v <= 1.0 for v in _E22_THRESHOLDS_STRICT), _E22_THRESHOLDS_STRICT
 _E22_DFLASH_AUTO_K = tuple(
     int(v) for v in _e22_os.environ["E22_DFLASH_AUTO_K"].split(",")
 ) if _e22_os.environ.get("E22_DFLASH_AUTO_K", "").strip() else ()
 assert all(v >= 1 for v in _E22_DFLASH_AUTO_K), _E22_DFLASH_AUTO_K
+_E22_DFLASH_AUTO_K_STRICT = tuple(
+    int(v) for v in _e22_os.environ["E22_DFLASH_AUTO_K_STRICT"].split(",")
+) if _e22_os.environ.get("E22_DFLASH_AUTO_K_STRICT", "").strip() else ()
+assert all(v >= 1 for v in _E22_DFLASH_AUTO_K_STRICT), _E22_DFLASH_AUTO_K_STRICT
 _E22_MAX_CAPS = tuple(
     int(v) for v in _e22_os.environ["E22_AV_MAX_CAPS"].split(",")
 ) if _e22_os.environ.get("E22_AV_MAX_CAPS", "").strip() else _E22_DFLASH_AUTO_K
 assert all(v >= 1 for v in _E22_MAX_CAPS), _E22_MAX_CAPS
+_E22_MAX_CAPS_STRICT = tuple(
+    int(v) for v in _e22_os.environ["E22_AV_MAX_CAPS_STRICT"].split(",")
+) if _e22_os.environ.get("E22_AV_MAX_CAPS_STRICT", "").strip() else _E22_DFLASH_AUTO_K_STRICT
+assert all(v >= 1 for v in _E22_MAX_CAPS_STRICT), _E22_MAX_CAPS_STRICT
+
+
+def _e22_is_strict_active(always_strict: bool) -> bool:
+    if always_strict:
+        return True
+    try:
+        import pass3_fly_sidecar  # type: ignore[import-not-found]
+
+        return bool(pass3_fly_sidecar.is_all_strict())
+    except Exception:
+        return False
 _PROFILE_REPLAYS = 5
 
 if TYPE_CHECKING:
@@ -276,8 +298,10 @@ class AdaptiveVerificationManager:
         max_total_logits: int,
         copy_admitted_drafts_to_host: bool = False,
         max_concurrent_batches: int = 2,
+        always_strict: bool = False,
     ):
         self.req_states = req_states
+        self._always_strict = always_strict
         self.num_speculative_steps = req_states.num_speculative_steps
         device = req_states.device
         self._copy_stream = new_d2h_stream(device)
@@ -451,9 +475,15 @@ class AdaptiveVerificationManager:
         self._stale_idx, write_idx = ready_idx, self._stale_idx
 
         self._confidence_probs[input_batch.idx_mapping] = confidence_probs[:num_reqs]
-        if _E22_DFLASH_AUTO_K:
+        strict_now = _e22_is_strict_active(self._always_strict)
+        auto_k_sched = (
+            _E22_DFLASH_AUTO_K_STRICT
+            if (strict_now and _E22_DFLASH_AUTO_K_STRICT)
+            else _E22_DFLASH_AUTO_K
+        )
+        if auto_k_sched:
             k_drafted = min(
-                _E22_DFLASH_AUTO_K[min(max(num_reqs, 1), len(_E22_DFLASH_AUTO_K)) - 1],
+                auto_k_sched[min(max(num_reqs, 1), len(auto_k_sched)) - 1],
                 self.num_speculative_steps,
             )
             self._last_drafted_k[input_batch.idx_mapping_np[:num_reqs]] = k_drafted
@@ -497,15 +527,21 @@ class AdaptiveVerificationManager:
         survival_probability = np.cumprod(stale_confidences.astype(np.float64), axis=1)
         steps = np.arange(self.num_speculative_steps)
         raw_scheduled_sum = int(scheduled_drafts.sum())
-        if _E22_MAX_CAPS:
+        strict_now = _e22_is_strict_active(self._always_strict)
+        max_caps_sched = (
+            _E22_MAX_CAPS_STRICT
+            if (strict_now and _E22_MAX_CAPS_STRICT)
+            else _E22_MAX_CAPS
+        )
+        if max_caps_sched:
             cap_limit = min(
-                _E22_MAX_CAPS[min(max(num_reqs, 1), len(_E22_MAX_CAPS)) - 1],
+                max_caps_sched[min(max(num_reqs, 1), len(max_caps_sched)) - 1],
                 self.num_speculative_steps,
             )
             eff_scheduled = np.minimum(scheduled_drafts, cap_limit)
         else:
             eff_scheduled = scheduled_drafts
-        if _E22_DFLASH_AUTO_K:
+        if _E22_DFLASH_AUTO_K or _E22_DFLASH_AUTO_K_STRICT:
             eff_scheduled = np.minimum(eff_scheduled, self._last_drafted_k[slots])
         valid = steps[None, :] < eff_scheduled[:, None]
         scores = np.sort(survival_probability[valid])[::-1]
@@ -540,7 +576,12 @@ class AdaptiveVerificationManager:
             for req_id, num_tokens in zip(req_ids, num_non_draft_tokens, strict=True)
         }
         draft_budget = int(np.argmax(num_tokens_to_estimated_accepted_tokens / costs))
-        threshold = (_E22_THRESHOLDS[min(max(num_reqs, 1), len(_E22_THRESHOLDS)) - 1] if _E22_THRESHOLDS
+        thresh_sched = (
+            _E22_THRESHOLDS_STRICT
+            if (strict_now and _E22_THRESHOLDS_STRICT)
+            else _E22_THRESHOLDS
+        )
+        threshold = (thresh_sched[min(max(num_reqs, 1), len(thresh_sched)) - 1] if thresh_sched
                      else _E22_THRESHOLD)  # E22 patch 61: by batch size
         if threshold is not None:  # E22 Track A: Ingine-style threshold budget
             above = (survival_probability >= threshold) & valid
@@ -751,6 +792,10 @@ def maybe_create_adaptive_verification_manager(
             "speculative config, or use a backend that does."
         )
 
+    spec_cfg = getattr(vllm_config, "speculative_config", None)
+    always_strict = (
+        getattr(spec_cfg, "rejection_sample_method", "standard") != "fly"
+    )
     return AdaptiveVerificationManager(
         req_states,
         query_start_loc,
@@ -758,4 +803,5 @@ def maybe_create_adaptive_verification_manager(
         max_total_logits=max_total_logits,
         copy_admitted_drafts_to_host=copy_admitted_drafts_to_host,
         max_concurrent_batches=vllm_config.max_concurrent_batches,
+        always_strict=always_strict,
     )

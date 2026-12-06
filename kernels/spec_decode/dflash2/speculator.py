@@ -129,6 +129,7 @@ def _tree_build_kernel(
     req_depth_ptr,       # [MAX_TREE_REQS, 10] int32
     req_anc_mask_ptr,    # [MAX_TREE_REQS, 10] int32
     req_lag_ptr,         # [MAX_TREE_REQS, 10, 4] int32
+    fly_ctrl_ptr,        # [32] int64 fixed-address FLy control tensor
     inv_tau,             # fp32 = 1.0 / tau
     p0_max_branch,       # fp32: only branch when max(p0) < p0_max_branch (0.0 disables)
     num_steps: tl.constexpr,
@@ -137,12 +138,14 @@ def _tree_build_kernel(
     top_k: tl.constexpr,
     BLOCK_K: tl.constexpr,
     WRITE_CONF: tl.constexpr,
+    STRICT_ONLY: tl.constexpr,
     MAX_REQS: tl.constexpr,
 ):
     """1-warp register-only Best-First Q<=10 Tree Builder over DFlash-2's [K, 16, 16] scores.
 
     Activates for greedy requests (temperature == 0.0) when root top-1 calibrated probability
-    is below `p0_max_branch`; confident or probabilistic requests set `req_active = 0` and
+    is below `p0_max_branch` (and when `STRICT_ONLY` is set, only while global strict mode is
+    active in `fly_ctrl_ptr`); confident or probabilistic requests set `req_active = 0` and
     retain the full-depth linear chain from `_selector_walk_kernel`.
     Nodes are emitted in decreasing joint probability P(path) order so parent[j] < j
     and every prefix 0..M truncated by AdaptiveVerification is a valid optimal subtree.
@@ -151,6 +154,12 @@ def _tree_build_kernel(
     req_state = tl.load(req_state_ptr + row * num_steps)
     if req_state < 0 or req_state >= MAX_REQS:
         return
+    if STRICT_ONLY:
+        s_start = tl.load(fly_ctrl_ptr + 0)
+        s_until = tl.load(fly_ctrl_ptr + 1)
+        if not ((s_start == 0) and (s_until >= 344064)):
+            tl.store(req_active_ptr + req_state, 0)
+            return
     temp = tl.load(temperature_ptr + req_state)
     if (temp > 0.0) or (p0_max_branch <= 0.0):
         tl.store(req_active_ptr + req_state, 0)
@@ -491,14 +500,18 @@ class DFlash2Speculator(DFlashSpeculator):
         if _e22_os.environ.get("E22_DFLASH_TREE", "0") == "1":
             from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
                 get_tree_state,
+                tree_max_bs,
+                tree_strict_only,
                 tree_tau,
             )
             from vllm.logger import init_logger
 
             get_tree_state(self.device).register_target_model(target_model)
             init_logger(__name__).warning(
-                "E22_DFLASH_TREE: enabled Q<=10 Best-First Tree Verification (tau=%.2f)",
+                "E22_DFLASH_TREE: enabled Q<=10 Best-First Tree Verification (tau=%.2f, max_bs=%d, strict_only=%s)",
                 tree_tau(),
+                tree_max_bs(),
+                tree_strict_only() and (not self._always_strict),
             )
         return model
 
@@ -574,7 +587,11 @@ class DFlash2Speculator(DFlashSpeculator):
                 tree_max_bs,
                 tree_p0_max,
                 tree_spine_len,
+                tree_strict_only,
                 tree_tau,
+            )
+            from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+                _get_fly_ctrl_tensor,
             )
 
             ts = get_tree_state(self.device)
@@ -583,6 +600,7 @@ class DFlash2Speculator(DFlashSpeculator):
             p0_gate = tree_p0_max() if num_reqs <= tree_max_bs() else 0.0
             t_nodes = min(k_active, MAX_TREE_Q - 1)
             s_len = min(tree_spine_len(), max(t_nodes - 1, 0))
+            strict_only = tree_strict_only() and (not self._always_strict)
             _tree_build_kernel[(num_reqs,)](
                 scores.contiguous(),
                 candidate_ids.contiguous(),
@@ -597,6 +615,7 @@ class DFlash2Speculator(DFlashSpeculator):
                 ts.req_depth,
                 ts.req_anc_mask,
                 ts.req_lag,
+                _get_fly_ctrl_tensor(self.device),
                 1.0 / tree_tau(),
                 p0_gate,
                 num_steps=k_active,
@@ -605,6 +624,7 @@ class DFlash2Speculator(DFlashSpeculator):
                 top_k=self.top_k,
                 BLOCK_K=triton.next_power_of_2(self.top_k),
                 WRITE_CONF=write_conf,
+                STRICT_ONLY=strict_only,
                 MAX_REQS=ts.max_reqs,
                 num_warps=1,
             )
