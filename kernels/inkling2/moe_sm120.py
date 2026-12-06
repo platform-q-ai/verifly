@@ -37,7 +37,7 @@ _E22_MXFP8_EXACT_TILES = __import__("os").environ.get("E22_MXFP8_EXACT_TILES", "
 _E22_MOE_PROJ_TILES = __import__("os").environ.get("E22_MOE_PROJ_TILES", "0") == "1"
 _E22_MOE_CUDA_SM120 = __import__("os").environ.get("E22_MOE_CUDA_SM120", "0") == "1"
 _E22_MOE_CUDA_PDL = __import__("os").environ.get("E22_MOE_CUDA_PDL", "auto")
-_E22_MOE_CUDA_SCOPE = __import__("os").environ.get("E22_MOE_CUDA_SCOPE", "tile16_only")
+_E22_MOE_CUDA_SCOPE = __import__("os").environ.get("E22_MOE_CUDA_SCOPE", "all")
 assert _E22_MOE_CUDA_PDL in ("auto", "0", "1"), _E22_MOE_CUDA_PDL
 assert _E22_MOE_CUDA_SCOPE in ("all", "tile16_only", "tile16_p1_only", "p1_only", "tile16_and_p1"), _E22_MOE_CUDA_SCOPE
 
