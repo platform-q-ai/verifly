@@ -91,7 +91,9 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -v "$DRAFT_DIR:/draft:ro" \
   -v "${CACHE_VOLUME}:/root/.cache" \
   -v "$ROOT_DIR/kernels/inkling2/loop.py:$OPS_DIR/loop.py:ro" \
+  -v "$ROOT_DIR/kernels/inkling2/loop_sm120_cuda.py:$OPS_DIR/loop_sm120_cuda.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/moe.py:$OPS_DIR/moe.py:ro" \
+  -v "$ROOT_DIR/kernels/inkling2/route_sm120_cuda.py:$OPS_DIR/route_sm120_cuda.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/moe_sm120.py:$OPS_DIR/moe_sm120.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/moe_sm120_cuda.py:$OPS_DIR/moe_sm120_cuda.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/activation.py:$OPS_DIR/activation.py:ro" \
@@ -120,6 +122,8 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -e "E22_MOE_CUDA_SM120=${E22_MOE_CUDA_SM120:-1}" -e "E22_MOE_CUDA_PDL=${E22_MOE_CUDA_PDL:-auto}" \
   -e "E22_MOE_CUDA_SCOPE=${E22_MOE_CUDA_SCOPE:-all}" \
   -e "E22_MOE_CUDA_LDG256=${E22_MOE_CUDA_LDG256:-1}" \
+  -e "E22_ROUTE_CUDA_M32=${E22_ROUTE_CUDA_M32:-0}" -e "E22_ROUTE_CUDA_ERR_FMA=${E22_ROUTE_CUDA_ERR_FMA:-1}" \
+  -e "E22_FUSED_LOOP_CUDA=${E22_FUSED_LOOP_CUDA:-0}" \
   -e "E22_CERT_W4_HEAD=${E22_CERT_W4_HEAD:-1}" -e E22_CERT_W4_MODE=global_cs \
   -e "E22_FLY_DRAFT_GAP=${FLY_DRAFT_GAP}" -e "E22_FLY_DRAFT_GAP_TAIL=${FLY_DRAFT_GAP_TAIL}" \
   -e "E22_FLY_DRAFT_GAP_TAIL_START=${FLY_DRAFT_GAP_TAIL_START}" -e "E22_FLY_STRICT_TOKEN_MASK=${FLY_STRICT_TOKEN_MASK}" \

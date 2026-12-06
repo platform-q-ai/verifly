@@ -24,6 +24,12 @@ _E22_GF_TRITON = __import__("os").environ.get("E22_GF_TRITON", "0")
 assert _E22_GF_TRITON in ("0", "1"), f"E22_GF_TRITON must be 0 or 1, got {_E22_GF_TRITON!r}"
 _E22_GF_TRITON = _E22_GF_TRITON == "1"
 _E22_GF_WAVE = __import__("os").environ.get("E22_GF_WAVE", "0") == "1"  # patch 45
+_E22_FUSED_LOOP_CUDA_RAW = __import__("os").environ.get("E22_FUSED_LOOP_CUDA", "0")
+_E22_LOOP_CUDA_PARTS = (
+    {"pair", "gf", "blend"}
+    if _E22_FUSED_LOOP_CUDA_RAW == "1"
+    else (set() if _E22_FUSED_LOOP_CUDA_RAW in ("0", "") else {p.strip() for p in _E22_FUSED_LOOP_CUDA_RAW.split(",") if p.strip()})
+)
 
 
 @triton.jit
@@ -60,6 +66,12 @@ def e22_gain_forget(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tensor 
         or weight.stride(2) != 1
     ):
         return None
+    if "gf" in _E22_LOOP_CUDA_PARTS:
+        from .loop_sm120_cuda import e22_gain_forget_cuda
+
+        out_cuda = e22_gain_forget_cuda(hidden, weight, use_pdl=True)
+        if out_cuda is not None:
+            return out_cuda
     out = torch.empty((s, t, n), device=hidden.device, dtype=torch.float32)
     bn = 128 if _E22_GF_WAVE and s > 1 else 64  # E22_GF_WAVE: one wave of programs for 3 streams
     _e22_gain_forget_kernel[(s, triton.cdiv(n, bn))](
@@ -110,6 +122,12 @@ def pair_rms_norm(dest: torch.Tensor, message: torch.Tensor, msg_ready: bool = F
     assert dest.shape == message.shape and message.is_contiguous()
     assert dest.stride(1) == d and dest.stride(2) == 1
     assert dest.dtype == message.dtype == torch.float32
+    if num_tokens and "pair" in _E22_LOOP_CUDA_PARTS:
+        from .loop_sm120_cuda import pair_rms_norm_cuda
+
+        out_cuda = pair_rms_norm_cuda(dest, message, msg_ready=msg_ready, use_pdl=_E22_PDL2_PY)
+        if out_cuda is not None:
+            return out_cuda
     out = message.new_empty((num_streams, num_tokens, 2 * d), dtype=torch.bfloat16)
     if num_tokens:
         _pair_rms_norm_kernel[(num_streams, num_tokens)](
@@ -197,6 +215,15 @@ def blend_rms_norm(
     assert gain_forget.shape == (num_streams, num_tokens, 2 * d)
     assert gain_forget.is_contiguous() and gain_forget.dtype == torch.float32
     assert norm_weight.shape == (num_streams, d) and norm_weight.stride(1) == 1
+    if num_tokens and "blend" in _E22_LOOP_CUDA_PARTS:
+        from .loop_sm120_cuda import blend_rms_norm_cuda
+
+        out_cuda = blend_rms_norm_cuda(
+            dest, message, gain_forget, norm_weight, norm_eps,
+            pre_tanh=pre_tanh, use_pdl=_E22_PDL2_PY,
+        )
+        if out_cuda is not None:
+            return out_cuda
     out = message.new_empty((num_streams, num_tokens, d), dtype=torch.bfloat16)
     if num_tokens:
         _blend_rms_norm_kernel[(num_streams, num_tokens)](
