@@ -57,6 +57,22 @@ def tree_spine_len() -> int:
     return int(os.environ.get("E22_DFLASH_TREE_SPINE", "0"))
 
 
+def tree_strict_only() -> bool:
+    return os.environ.get("E22_DFLASH_TREE_STRICT_ONLY", "0") == "1"
+
+
+def is_strict_active(always_strict: bool = False) -> bool:
+    """Zero-sync check of whether Strict Exact verification is currently active."""
+    if always_strict:
+        return True
+    try:
+        import pass3_fly_sidecar  # type: ignore[import-not-found]
+
+        return bool(pass3_fly_sidecar.is_all_strict())
+    except Exception:
+        return False
+
+
 @triton.jit
 def _prepare_batch_tree_kernel(
     idx_mapping_ptr,

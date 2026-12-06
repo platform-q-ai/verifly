@@ -39,6 +39,21 @@ _E22_DFLASH_AUTO_K = tuple(
     int(v) for v in _e22_os.environ["E22_DFLASH_AUTO_K"].split(",")
 ) if _e22_os.environ.get("E22_DFLASH_AUTO_K", "").strip() else ()
 assert all(v >= 1 for v in _E22_DFLASH_AUTO_K), _E22_DFLASH_AUTO_K
+_E22_DFLASH_AUTO_K_STRICT = tuple(
+    int(v) for v in _e22_os.environ["E22_DFLASH_AUTO_K_STRICT"].split(",")
+) if _e22_os.environ.get("E22_DFLASH_AUTO_K_STRICT", "").strip() else ()
+assert all(v >= 1 for v in _E22_DFLASH_AUTO_K_STRICT), _E22_DFLASH_AUTO_K_STRICT
+
+
+def _e22_is_strict_active(always_strict: bool) -> bool:
+    if always_strict:
+        return True
+    try:
+        import pass3_fly_sidecar  # type: ignore[import-not-found]
+
+        return bool(pass3_fly_sidecar.is_all_strict())
+    except Exception:
+        return False
 
 
 class DFlashSpeculator(DraftModelSpeculator):
@@ -57,6 +72,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         super().__init__(vllm_config, device)
 
         # See SpeculativeConfig.prefill_context_kv_only.
+        self._always_strict = (
+            getattr(speculative_config, "rejection_sample_method", "standard") != "fly"
+        )
         self.context_kv_only = speculative_config.prefill_context_kv_only
         if self.context_kv_only:
             self.use_draft_logits = False
@@ -141,9 +159,9 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.sample_col = torch.arange(
             self.num_speculative_steps, dtype=torch.int32, device=device
         ).repeat(self.max_num_reqs)
-        valid_ks = {
-            self._active_k_for_batch(r) for r in range(1, self.max_num_reqs + 1)
-        } | {self.num_speculative_steps}
+        valid_ks = {self.num_speculative_steps}
+        for r in range(1, self.max_num_reqs + 1):
+            valid_ks.update(self._all_ks_for_batch(r))
         self._sample_col_by_k = {
             k: (
                 self.sample_col
@@ -185,11 +203,22 @@ class DFlashSpeculator(DraftModelSpeculator):
                 attn._e22_block = block_size
                 attn._e22_cu_q = cu_q
 
-    def _active_k_for_batch(self, num_reqs: int) -> int:
-        if not _E22_DFLASH_AUTO_K:
+    def _k_from_schedule(self, schedule: tuple[int, ...], num_reqs: int) -> int:
+        if not schedule:
             return self.num_speculative_steps
-        idx = min(max(num_reqs, 1), len(_E22_DFLASH_AUTO_K)) - 1
-        return min(max(_E22_DFLASH_AUTO_K[idx], 1), self.num_speculative_steps)
+        idx = min(max(num_reqs, 1), len(schedule)) - 1
+        return min(max(schedule[idx], 1), self.num_speculative_steps)
+
+    def _all_ks_for_batch(self, num_reqs: int) -> tuple[int, ...]:
+        ks = {self._k_from_schedule(_E22_DFLASH_AUTO_K, num_reqs)}
+        if _E22_DFLASH_AUTO_K_STRICT:
+            ks.add(self._k_from_schedule(_E22_DFLASH_AUTO_K_STRICT, num_reqs))
+        return tuple(sorted(ks))
+
+    def _active_k_for_batch(self, num_reqs: int) -> int:
+        if _E22_DFLASH_AUTO_K_STRICT and _e22_is_strict_active(self._always_strict):
+            return self._k_from_schedule(_E22_DFLASH_AUTO_K_STRICT, num_reqs)
+        return self._k_from_schedule(_E22_DFLASH_AUTO_K, num_reqs)
 
     def _active_q_for_batch(self, num_reqs: int) -> int:
         return self._active_k_for_batch(num_reqs) + (
@@ -229,9 +258,11 @@ class DFlashSpeculator(DraftModelSpeculator):
             cudagraph_mode = CUDAGraphMode.NONE
 
         decode_query_lens: dict[int, int] = {}
+        anchor_add = 0 if self.sample_from_anchor else 1
         for r in range(1, self.max_num_reqs + 1):
-            q = self._active_q_for_batch(r)
-            decode_query_lens[q] = max(decode_query_lens.get(q, 0), r)
+            for k in self._all_ks_for_batch(r):
+                q = k + anchor_add
+                decode_query_lens[q] = max(decode_query_lens.get(q, 0), r)
 
         self.query_cudagraph_manager = DFlashCudaGraphManager(
             self.vllm_config,
@@ -242,13 +273,15 @@ class DFlashSpeculator(DraftModelSpeculator):
 
     def capture(self) -> None:
         logger.info("Capturing model for %s speculator...", self._speculator_name)
-        if _E22_DFLASH_AUTO_K:
+        if _E22_DFLASH_AUTO_K or _E22_DFLASH_AUTO_K_STRICT:
+            anchor_add = 0 if self.sample_from_anchor else 1
             for r in range(1, self.max_num_reqs + 1):
-                q = self._active_q_for_batch(r)
-                if q not in self._e22_cu_q_by_block:
-                    self._e22_cu_q_by_block[q] = (
-                        torch.arange(0, 1025, dtype=torch.int32, device=self.device) * q
-                    )
+                for k in self._all_ks_for_batch(r):
+                    q = k + anchor_add
+                    if q not in self._e22_cu_q_by_block:
+                        self._e22_cu_q_by_block[q] = (
+                            torch.arange(0, 1025, dtype=torch.int32, device=self.device) * q
+                        )
         # Padded sample rows must not scatter into a live request during capture.
         self.sample_indices.zero_()
         self.sample_pos.zero_()
@@ -472,7 +505,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
     ) -> None:
         q_per_req = num_tokens_padded // num_reqs
-        if _E22_DFLASH_AUTO_K:
+        if _E22_DFLASH_AUTO_K or _E22_DFLASH_AUTO_K_STRICT:
             self._set_draft_block_size(q_per_req)
         last_hidden_states = self._run_model(
             num_tokens_padded,
@@ -507,8 +540,9 @@ class DFlashSpeculator(DraftModelSpeculator):
 
     def _num_graph_context_tokens(self, num_reqs: int) -> int:
         # Context rows a captured draft step stores: one full verify per request.
+        max_k = max(self._all_ks_for_batch(num_reqs))
         return min(
-            num_reqs * (self._active_k_for_batch(num_reqs) + 1),
+            num_reqs * (max_k + 1),
             self.max_num_tokens,
         )
 
