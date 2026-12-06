@@ -361,6 +361,10 @@ class AdaptiveVerificationManager:
                 resets.append(req_idx)
         self._confidence_probs[req_idx].fill_(1.0)
         self._last_drafted_k[req_idx] = self.num_speculative_steps
+        if __import__("os").environ.get("E22_DFLASH_TREE", "0") == "1":
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
+
+            get_tree_state(self.req_states.device).clear_req(req_idx)
 
     def batches_to_profile(self, capture_sizes: list[int]) -> Iterator[dict[str, int]]:
         """Dummy-run kwargs whose step timings seed the cost tables.
@@ -677,6 +681,12 @@ class AdaptiveVerificationManager:
                 self._admitted_drafts_event.record()
             admitted_drafts = AdmittedDraftCounts(
                 admitted_cpu, self._admitted_drafts_event
+            )
+        if __import__("os").environ.get("E22_DFLASH_TREE", "0") == "1":
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
+
+            get_tree_state(idx_mapping.device).prepare_batch(
+                idx_mapping, num_reqs, capacities
             )
         return (
             self._cu_num_logits[: num_reqs + 1],

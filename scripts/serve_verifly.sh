@@ -30,6 +30,12 @@ DFLASH_CTX_GRAFT="${DFLASH_CTX_GRAFT:-}"
 DFLASH_CTX_GRAFT_SCALE="${DFLASH_CTX_GRAFT_SCALE:-1.0}"
 DFLASH_CTX_GRAFT_DTYPE="${DFLASH_CTX_GRAFT_DTYPE:-bf16}"
 DFLASH_CTX_GRAFT_KERNEL="${DFLASH_CTX_GRAFT_KERNEL:-fused}"
+DFLASH_TREE="${DFLASH_TREE:-0}"
+DFLASH_TREE_TAU="${DFLASH_TREE_TAU:-1.25}"
+DFLASH_TREE_P0_MAX="${DFLASH_TREE_P0_MAX:-1.01}"
+DFLASH_TREE_MAX_BS="${DFLASH_TREE_MAX_BS:-2}"
+DFLASH_TREE_NO_FLY="${DFLASH_TREE_NO_FLY:-1}"
+DFLASH_TREE_SPINE="${DFLASH_TREE_SPINE:-0}"
 ENABLE_THINK_NUDGE="${ENABLE_THINK_NUDGE:-0}"
 
 EXTRA_VLLM_ARGS=()
@@ -75,6 +81,7 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -v "$ROOT_DIR/kernels/inkling2/moe_sm120_cuda.py:$OPS_DIR/moe_sm120_cuda.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/activation.py:$OPS_DIR/activation.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/gemv.py:$OPS_DIR/gemv.py:ro" \
+  -v "$ROOT_DIR/kernels/inkling2/sconv.py:$OPS_DIR/sconv.py:ro" \
   -v "$ROOT_DIR/kernels/inkling2/attention_sm90.py:$OPS_DIR/attention_sm90.py:ro" \
   -v "$ROOT_DIR/kernels/spec_decode/rejection_sampler_utils.py:$SPEC_DIR/rejection_sampler_utils.py:ro" \
   -v "$ROOT_DIR/kernels/spec_decode/adaptive_verification.py:$SPEC_DIR/adaptive_verification.py:ro" \
@@ -83,6 +90,7 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -v "$ROOT_DIR/kernels/spec_decode/dflash/speculator.py:$SPEC_DIR/dflash/speculator.py:ro" \
   -v "$ROOT_DIR/kernels/spec_decode/dflash2/speculator.py:$SPEC_DIR/dflash2/speculator.py:ro" \
   -v "$ROOT_DIR/kernels/spec_decode/dflash2/ctx_graft.py:$SPEC_DIR/dflash2/ctx_graft.py:ro" \
+  -v "$ROOT_DIR/kernels/spec_decode/dflash2/tree_state.py:$SPEC_DIR/dflash2/tree_state.py:ro" \
   -v "$ROOT_DIR/sidecar:/verifly_sidecar:ro" \
   -e PYTHONPATH=/verifly_sidecar:/opt/think-nudge \
   "${SIDECAR_ARGS[@]}" \
@@ -98,6 +106,9 @@ docker run -d --name "$CONTAINER_NAME" --gpus all --ipc=host --restart no \
   -e "E22_CERT_W4_HEAD=${E22_CERT_W4_HEAD:-1}" -e E22_CERT_W4_MODE=global_cs \
   -e "E22_AV_THRESHOLDS=${AV_THRESHOLDS}" -e E22_AV_MIN=1 \
   -e "E22_AV_MAX_CAPS=${AV_MAX_CAPS}" -e "E22_DFLASH_AUTO_K=${DFLASH_AUTO_K}" \
+  -e "E22_DFLASH_TREE=${DFLASH_TREE}" -e "E22_DFLASH_TREE_TAU=${DFLASH_TREE_TAU}" \
+  -e "E22_DFLASH_TREE_P0_MAX=${DFLASH_TREE_P0_MAX}" -e "E22_DFLASH_TREE_MAX_BS=${DFLASH_TREE_MAX_BS}" \
+  -e "E22_DFLASH_TREE_NO_FLY=${DFLASH_TREE_NO_FLY}" -e "E22_DFLASH_TREE_SPINE=${DFLASH_TREE_SPINE}" \
   "$IMAGE" \
   --model /model --served-model-name "$SERVED_MODEL_NAME" --host 0.0.0.0 --port 8000 \
   --max-model-len 344064 --max-num-seqs "${MAX_NUM_SEQS}" --max-num-batched-tokens 2048 \

@@ -611,6 +611,15 @@ class DFlashSpeculator(DraftModelSpeculator):
         num_query_tokens = num_reqs * q_per_req
         max_seq_len = input_batch.seq_lens_cpu_upper_bound[:num_reqs].max().item()
         self.draft_max_seq_len = min(max_seq_len + q_per_req, self.max_model_len)
+        if not dummy_run and __import__("os").environ.get("E22_DFLASH_TREE", "0") == "1":
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
+
+            get_tree_state(self.device).compact_winning_branch(
+                num_reqs,
+                input_batch.query_start_loc,
+                attn_metadata,
+                aux_hidden_states,
+            )
 
         # NOTE: To avoid CPU-GPU synchronization without CPU knowing the
         # number of rejected tokens, we maintain the size of input_ids and
