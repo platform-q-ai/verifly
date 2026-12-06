@@ -110,7 +110,11 @@ def _rel_attention_kernel(
     BLOCK_N: tl.constexpr,
     TreeActive=None,
     TreeDepth=None,
-    TreeAncMask=None,
+    TreeLeafId=None,
+    TreeLeafSlot=None,
+    TreeLeafLen=None,
+    TreeNumLeaves=None,
+    TreeMaxDepth=None,
     USE_TREE: tl.constexpr = False,
 ):
     if _E22B_PDL_CHAIN:
@@ -188,7 +192,9 @@ def _rel_attention_kernel(
     token = (q_start + tok).to(tl.int64)
     is_tree = False
     tok_depth = tok
-    tok_anc = tl.zeros([BLOCK_M], tl.int32)
+    row_leaf = tl.zeros([BLOCK_M], tl.int32)
+    b_num_leaves = tl.zeros((), tl.int32)
+    tree_blk_lo = past // BLOCK_N
     if USE_TREE:
         is_tree = (tl.load(TreeActive + req) != 0) & (q_len <= 10)
     if DRAFT:
@@ -203,10 +209,12 @@ def _rel_attention_kernel(
             tok_c = tl.minimum(tl.maximum(tok, 0), 9)
             td = tl.load(TreeDepth + req * 10 + tok_c, mask=row_valid & is_tree, other=0)
             tok_depth = tl.where(is_tree, td, tok)
-            tok_anc = tl.load(TreeAncMask + req * 10 + tok_c, mask=row_valid & is_tree, other=0)
+            row_leaf = tl.load(TreeLeafId + req * 10 + tok_c, mask=row_valid & is_tree, other=0)
+            b_num_leaves = tl.load(TreeNumLeaves + req)
+            b_max_depth = tl.load(TreeMaxDepth + req)
             pos = past + tok_depth
             pos_lo = tl.where(is_tree, past, pos_lo)
-            pos_hi = tl.where(is_tree, seqlen_k - 1, pos_hi)
+            pos_hi = tl.where(is_tree, past + b_max_depth, pos_hi)
     # Visible key blocks of the tile, split `split` taking every
     # `num_splits`-th of them.
     n_lo = 0
@@ -235,7 +243,12 @@ def _rel_attention_kernel(
     acc = tl.zeros([BLOCK_M, D], tl.float32)
     block_table = BlockTable + req.to(tl.int64) * stride_bt
     kv_off = kv_head * stride_kv_h
-    for i in range(num_iters):
+    n_lin_hi = tl.where(is_tree, tl.minimum(n_hi, tree_blk_lo), n_hi) if USE_TREE else n_hi
+    num_lin = tl.maximum(n_lin_hi - n_lo - split + num_splits - 1, 0) // num_splits
+
+    # Loop 1: Pure linear innermost loop (100% of non-tree steps AND 100% of < past context blocks
+    # in tree mode). Keeping this loop free of nested loops preserves full num_stages software pipelining!
+    for i in range(num_lin):
         n = n_lo + split + i * num_splits
         keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
         key_valid = keys < seqlen_k
@@ -252,33 +265,14 @@ def _rel_attention_kernel(
                 other=0.0,
             ).to(q.dtype)
         s = tl.dot(q, k) * qk_scale
-        if USE_TREE:
-            in_tree = is_tree & (keys >= past)
-            k_j = tl.minimum(tl.maximum(keys - past, 0), 9)
-            k_depth = tl.load(TreeDepth + req * 10 + k_j, mask=in_tree & key_valid, other=0)
-            key_lpos = tl.where(in_tree, past + k_depth, keys)
-            dist = pos[:, None] - key_lpos[None, :]
-            tree_vis = tl.where(
-                in_tree[None, :],
-                ((tok_anc[:, None] >> k_j[None, :]) & 1) != 0,
-                True,
-            )
-            visible = tree_vis & (dist >= 0) & key_valid[None, :]
-            if WINDOW > 0:
-                visible &= dist < WINDOW
-            if not DRAFT:
-                in_extent = visible & (dist < E) & row_valid[:, None]
-                bias = tl.load(rel_row[:, None] + key_lpos[None, :], mask=in_extent, other=0.0)
-                s += bias.to(tl.float32) * LOG2E
-        else:
-            dist = pos[:, None] - keys[None, :]
-            visible = (dist >= 0) & key_valid[None, :]
-            if WINDOW > 0:
-                visible &= dist < WINDOW
-            if not DRAFT:
-                in_extent = visible & (dist < E) & row_valid[:, None]
-                bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
-                s += bias.to(tl.float32) * LOG2E
+        dist = pos[:, None] - keys[None, :]
+        visible = (dist >= 0) & key_valid[None, :]
+        if WINDOW > 0:
+            visible &= dist < WINDOW
+        if not DRAFT:
+            in_extent = visible & (dist < E) & row_valid[:, None]
+            bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
+            s += bias.to(tl.float32) * LOG2E
         s = tl.where(visible, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
@@ -295,6 +289,74 @@ def _rel_attention_kernel(
             ).to(q.dtype)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         m_i = m_new
+
+    # Loop 2: 0-ULP Leaf-Remapped Last-Block Tree Attention (ONLY 1-2 blocks when is_tree=True;
+    # skipped completely on FLy / non-tree steps!).
+    if USE_TREE:
+        if is_tree:
+            for ti in range(num_lin, num_iters):
+                n = n_lo + split + ti * num_splits
+                keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
+                for b in range(b_num_leaves):
+                    row_in_b = row_valid & (row_leaf == b)
+                    b_len = tl.load(TreeLeafLen + req * 4 + b)
+                    if (tl.sum(row_in_b.to(tl.int32), axis=0) > 0) & (
+                        n * BLOCK_N < past + b_len
+                    ):
+                        b_key_valid = keys < (past + b_len)
+                        in_t = (keys >= past) & b_key_valid
+                        d_off = tl.minimum(tl.maximum(keys - past, 0), 9)
+                        slot_j = tl.load(
+                            TreeLeafSlot + req * 40 + b * 10 + d_off, mask=in_t, other=0
+                        )
+                        phys_keys = tl.where(in_t, past + slot_j, keys)
+                        page = tl.load(
+                            block_table + phys_keys // PAGE, mask=b_key_valid, other=0
+                        )
+                        kv_ptrs = (
+                            page.to(tl.int64) * stride_kv_blk
+                            + (phys_keys % PAGE) * stride_kv_slot
+                            + kv_off
+                        )
+                        if K.dtype.element_ty.primitive_bitwidth == 8:
+                            k = _load_fp8_kv(K, kv_ptrs, b_key_valid, q.dtype, D).T
+                        else:
+                            k = tl.load(
+                                K + kv_ptrs[None, :] + offs_d[:, None],
+                                mask=b_key_valid[None, :],
+                                other=0.0,
+                            ).to(q.dtype)
+                        s = tl.dot(q, k) * qk_scale
+                        dist = pos[:, None] - keys[None, :]
+                        visible = (dist >= 0) & b_key_valid[None, :]
+                        if WINDOW > 0:
+                            visible &= dist < WINDOW
+                        if not DRAFT:
+                            in_extent = visible & (dist < E) & row_valid[:, None]
+                            bias = tl.load(
+                                rel_row[:, None] + keys[None, :],
+                                mask=in_extent,
+                                other=0.0,
+                            )
+                            s += bias.to(tl.float32) * LOG2E
+                        s = tl.where(visible, s, float("-inf"))
+                        m_new = tl.maximum(m_i, tl.max(s, 1))
+                        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+                        alpha = tl.exp2(m_i - m_safe)
+                        p = tl.exp2(s - m_safe[:, None])
+                        if V.dtype.element_ty.primitive_bitwidth == 8:
+                            v = _load_fp8_kv(V, kv_ptrs, b_key_valid, q.dtype, D)
+                        else:
+                            v = tl.load(
+                                V + kv_ptrs[:, None] + offs_d[None, :],
+                                mask=b_key_valid[:, None],
+                                other=0.0,
+                            ).to(q.dtype)
+                        l_new = l_i * alpha + tl.sum(p, 1)
+                        acc_new = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+                        m_i = tl.where(row_in_b, m_new, m_i)
+                        l_i = tl.where(row_in_b, l_new, l_i)
+                        acc = tl.where(row_in_b[:, None], acc_new, acc)
 
     empty = l_i == 0.0
     o = acc / tl.where(empty, 1.0, l_i)[:, None]
@@ -410,14 +472,26 @@ def rel_attention(
     else:
         assert out.is_contiguous() and lse.is_contiguous()
         out_strides = (0, 0, 0, 0)
-    use_tree = _E22_DFLASH_TREE_PY and (not draft) and (not pf_opt) and (max_query_len <= 10)
+    use_tree = (
+        _E22_DFLASH_TREE_PY
+        and (not draft)
+        and (not pf_opt)
+        and (max_query_len <= 10)
+        and (num_tokens <= int(__import__("os").environ.get("E22_DFLASH_TREE_MAX_BS", "2")) * 10)
+    )
     if use_tree:
         from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
 
         _ts = get_tree_state(q.device)
-        tree_active, tree_depth, tree_anc = _ts.batch_active, _ts.batch_depth, _ts.batch_anc_mask
+        tree_active = _ts.batch_active
+        tree_depth = _ts.batch_depth
+        tree_leaf_id = _ts.batch_leaf_id
+        tree_leaf_slot = _ts.batch_leaf_slot
+        tree_leaf_len = _ts.batch_leaf_len
+        tree_num_leaves = _ts.batch_num_leaves
+        tree_max_depth = _ts.batch_max_depth
     else:
-        tree_active = tree_depth = tree_anc = q
+        tree_active = tree_depth = tree_leaf_id = tree_leaf_slot = tree_leaf_len = tree_num_leaves = tree_max_depth = q
     _rel_attention_kernel[grid](
         q,
         key_cache,
@@ -455,7 +529,11 @@ def rel_attention(
         BLOCK_N=64 if (pf_opt or block_m >= 128) else 128 if block_m <= 32 else 64,
         TreeActive=tree_active,
         TreeDepth=tree_depth,
-        TreeAncMask=tree_anc,
+        TreeLeafId=tree_leaf_id,
+        TreeLeafSlot=tree_leaf_slot,
+        TreeLeafLen=tree_leaf_len,
+        TreeNumLeaves=tree_num_leaves,
+        TreeMaxDepth=tree_max_depth,
         USE_TREE=use_tree,
         num_warps=4 if pf_opt else (8 if block_m >= 128 else 4),
         num_stages=3 if pf_opt else 2,

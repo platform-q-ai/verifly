@@ -517,7 +517,16 @@ def install_pass3_hook() -> None:
         num_passes = self.config.num_loop_passes
         stack = inputs_embeds.new_empty((self._max_loop_blocks() + 1, num_tokens, hidden))
         stack[0].copy_(inputs_embeds)
-        tau = self._log_scaling_tau(positions)
+        tau_pos = positions
+        if (
+            os.environ.get("E22_DFLASH_TREE", "0") == "1"
+            and num_tokens <= 80
+            and self.config.log_scaling_n_floor is not None
+        ):
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
+
+            tau_pos = positions + get_tree_state(positions.device).batch_pos_delta[:num_tokens]
+        tau = self._log_scaling_tau(tau_pos)
         workspace = self.allreduce_workspace
         plan = [(False, False)] * 2
         if workspace is not None and loop_mod.conv_metadata(self.layers[0].conv_state) is not None:

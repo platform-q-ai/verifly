@@ -32,6 +32,8 @@ from vllm.triton_utils import tl, triton
 MAX_TREE_REQS = 512
 MAX_TREE_Q = 10  # 1 root anchor + up to 9 draft nodes (rows = Q*3 <= 30 <= 32 -> BLOCK_N=128)
 MAX_TREE_LAG = 4  # Inkling-2 ShortConv window W = 4
+MAX_TREE_LEAVES = 4  # Max root-to-leaf paths for 0-ULP leaf-remapped last-block attention
+MAX_TREE_POS_DELTA = 80  # Max pure-decode tokens (8 reqs x Q=10) for tree tau adjustment
 
 
 def tree_enabled() -> bool:
@@ -62,6 +64,11 @@ def tree_strict_only() -> bool:
     return os.environ.get("E22_DFLASH_TREE_STRICT_ONLY", "0") == "1"
 
 
+def tree_max_leaves() -> int:
+    v = int(os.environ.get("E22_DFLASH_TREE_MAX_LEAVES", "2"))
+    return min(max(v, 1), MAX_TREE_LEAVES)
+
+
 def is_strict_active(always_strict: bool = False) -> bool:
     """Zero-sync check of whether Strict Exact verification is currently active."""
     if always_strict:
@@ -78,28 +85,44 @@ def is_strict_active(always_strict: bool = False) -> bool:
 def _prepare_batch_tree_kernel(
     idx_mapping_ptr,
     num_admitted_ptr,
+    query_start_loc_ptr,
     req_active_ptr,
     req_parent_ptr,
     req_depth_ptr,
     req_anc_mask_ptr,
     req_lag_ptr,
+    req_leaf_id_ptr,
+    req_leaf_slot_ptr,
+    req_leaf_len_ptr,
+    req_num_leaves_ptr,
     batch_active_ptr,
     batch_parent_ptr,
     batch_depth_ptr,
     batch_anc_mask_ptr,
     batch_lag_ptr,
+    batch_leaf_id_ptr,
+    batch_leaf_slot_ptr,
+    batch_leaf_len_ptr,
+    batch_num_leaves_ptr,
+    batch_max_depth_ptr,
+    batch_pos_delta_ptr,
     num_reqs,
     HAS_ADMITTED: tl.constexpr,
+    HAS_QSL: tl.constexpr,
     MAX_REQS: tl.constexpr,
     MAX_Q: tl.constexpr,
     MAX_LAG: tl.constexpr,
+    MAX_LEAVES: tl.constexpr,
+    MAX_POS_DELTA: tl.constexpr,
 ):
     r = tl.program_id(0)
     if r >= num_reqs:
         tl.store(batch_active_ptr + r, 0)
+        tl.store(batch_num_leaves_ptr + r, 0)
+        tl.store(batch_max_depth_ptr + r, 0)
         return
     req_idx = tl.load(idx_mapping_ptr + r)
-    admitted = tl.load(num_admitted_ptr + r) if HAS_ADMITTED else 1
+    admitted = tl.load(num_admitted_ptr + r) if HAS_ADMITTED else (MAX_Q - 1)
     active = 0
     if req_idx >= 0 and req_idx < MAX_REQS and admitted > 0 and admitted < MAX_Q:
         active = tl.load(req_active_ptr + req_idx)
@@ -110,19 +133,68 @@ def _prepare_batch_tree_kernel(
         p = tl.load(req_parent_ptr + req_idx * MAX_Q + q_offs, mask=q_mask, other=-1)
         d = tl.load(req_depth_ptr + req_idx * MAX_Q + q_offs, mask=q_mask, other=0)
         a = tl.load(req_anc_mask_ptr + req_idx * MAX_Q + q_offs, mask=q_mask, other=0)
+        li = tl.load(req_leaf_id_ptr + req_idx * MAX_Q + q_offs, mask=q_mask, other=0)
         tl.store(batch_parent_ptr + r * MAX_Q + q_offs, p, mask=q_mask)
         tl.store(batch_depth_ptr + r * MAX_Q + q_offs, d, mask=q_mask)
         tl.store(batch_anc_mask_ptr + r * MAX_Q + q_offs, a, mask=q_mask)
+        tl.store(batch_leaf_id_ptr + r * MAX_Q + q_offs, li, mask=q_mask)
         lag_offs = tl.arange(0, 64)
         lag_mask = lag_offs < (MAX_Q * MAX_LAG)
         lg = tl.load(req_lag_ptr + req_idx * (MAX_Q * MAX_LAG) + lag_offs, mask=lag_mask, other=0)
         tl.store(batch_lag_ptr + r * (MAX_Q * MAX_LAG) + lag_offs, lg, mask=lag_mask)
 
+        # Copy leaf_slot tables and trim leaf_len to admitted nodes (slot <= admitted)
+        n_leaves = tl.load(req_num_leaves_ptr + req_idx)
+        n_leaves = tl.minimum(tl.maximum(n_leaves, 1), MAX_LEAVES)
+        tl.store(batch_num_leaves_ptr + r, n_leaves)
+        max_d = tl.zeros((), tl.int32)
+        for b in tl.static_range(MAX_LEAVES):
+            raw_len = tl.load(req_leaf_len_ptr + req_idx * MAX_LEAVES + b)
+            slots = tl.load(
+                req_leaf_slot_ptr + (req_idx * MAX_LEAVES + b) * MAX_Q + q_offs,
+                mask=q_mask,
+                other=-1,
+            )
+            tl.store(
+                batch_leaf_slot_ptr + (r * MAX_LEAVES + b) * MAX_Q + q_offs,
+                slots,
+                mask=q_mask,
+            )
+            # Because parent[j] < j, valid slots along a leaf form a contiguous prefix
+            valid_prefix = q_mask & (q_offs < raw_len) & (slots >= 0) & (slots <= admitted)
+            t_len = tl.where(b < n_leaves, tl.sum(valid_prefix.to(tl.int32), axis=0), 0)
+            tl.store(batch_leaf_len_ptr + r * MAX_LEAVES + b, t_len)
+            max_d = tl.maximum(max_d, tl.maximum(t_len - 1, 0))
+        tl.store(batch_max_depth_ptr + r, max_d)
+
+        if HAS_QSL:
+            q_start = tl.load(query_start_loc_ptr + r)
+            tok_pos = q_start + q_offs
+            delta_mask = q_mask & (q_offs <= admitted) & (tok_pos >= 0) & (tok_pos < MAX_POS_DELTA)
+            tl.store(batch_pos_delta_ptr + tok_pos, d - q_offs, mask=delta_mask)
+    else:
+        tl.store(batch_num_leaves_ptr + r, 0)
+        tl.store(batch_max_depth_ptr + r, 0)
+        if HAS_QSL:
+            q_start = tl.load(query_start_loc_ptr + r)
+            q_end = tl.load(query_start_loc_ptr + r + 1)
+            q_offs = tl.arange(0, 16)
+            tok_pos = q_start + q_offs
+            z_mask = (tok_pos < q_end) & (tok_pos >= 0) & (tok_pos < MAX_POS_DELTA)
+            tl.store(batch_pos_delta_ptr + tok_pos, 0, mask=z_mask)
+
 
 @triton.jit
-def _clear_batch_tree_kernel(batch_active_ptr, max_reqs: tl.constexpr):
+def _clear_batch_tree_kernel(
+    batch_active_ptr,
+    batch_pos_delta_ptr,
+    max_reqs: tl.constexpr,
+    max_pos_delta: tl.constexpr,
+):
     offs = tl.arange(0, max_reqs)
     tl.store(batch_active_ptr + offs, 0)
+    p_offs = tl.arange(0, 128)
+    tl.store(batch_pos_delta_ptr + p_offs, 0, mask=p_offs < max_pos_delta)
 
 
 @triton.jit
@@ -229,6 +301,10 @@ class DFlashTreeState:
         self.req_depth = torch.zeros((max_reqs, MAX_TREE_Q), **i32)
         self.req_anc_mask = torch.zeros((max_reqs, MAX_TREE_Q), **i32)
         self.req_lag = torch.zeros((max_reqs, MAX_TREE_Q, MAX_TREE_LAG), **i32)
+        self.req_leaf_id = torch.zeros((max_reqs, MAX_TREE_Q), **i32)
+        self.req_leaf_slot = torch.full((max_reqs, MAX_TREE_LEAVES, MAX_TREE_Q), -1, **i32)
+        self.req_leaf_len = torch.zeros((max_reqs, MAX_TREE_LEAVES), **i32)
+        self.req_num_leaves = torch.zeros(max_reqs, **i32)
 
         # Per-batch active state (indexed by batch req idx, read inside CUDAGraph)
         self.batch_active = torch.zeros(max_reqs, **i32)
@@ -236,6 +312,12 @@ class DFlashTreeState:
         self.batch_depth = torch.zeros((max_reqs, MAX_TREE_Q), **i32)
         self.batch_anc_mask = torch.zeros((max_reqs, MAX_TREE_Q), **i32)
         self.batch_lag = torch.zeros((max_reqs, MAX_TREE_Q, MAX_TREE_LAG), **i32)
+        self.batch_leaf_id = torch.zeros((max_reqs, MAX_TREE_Q), **i32)
+        self.batch_leaf_slot = torch.full((max_reqs, MAX_TREE_LEAVES, MAX_TREE_Q), -1, **i32)
+        self.batch_leaf_len = torch.zeros((max_reqs, MAX_TREE_LEAVES), **i32)
+        self.batch_num_leaves = torch.zeros(max_reqs, **i32)
+        self.batch_max_depth = torch.zeros(max_reqs, **i32)
+        self.batch_pos_delta = torch.zeros(MAX_TREE_POS_DELTA, **i32)
 
         # Post-rejection winning-branch state (indexed by batch req idx)
         self.win_path = torch.zeros((max_reqs, MAX_TREE_Q), **i32)
@@ -309,6 +391,7 @@ class DFlashTreeState:
         idx_mapping: torch.Tensor,
         num_reqs: int,
         num_admitted_drafts: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
     ) -> None:
         """Copy persistent per-request tree metadata into batch-indexed CUDAGraph buffers."""
         self.needs_compact.zero_()
@@ -318,31 +401,53 @@ class DFlashTreeState:
             return
         n_active = min(num_reqs, self.max_reqs)
         has_admitted = num_admitted_drafts is not None
+        has_qsl = query_start_loc is not None
         adm = num_admitted_drafts if has_admitted else idx_mapping
+        qsl = query_start_loc if has_qsl else idx_mapping
         _prepare_batch_tree_kernel[(self.max_reqs,)](
             idx_mapping,
             adm,
+            qsl,
             self.req_active,
             self.req_parent,
             self.req_depth,
             self.req_anc_mask,
             self.req_lag,
+            self.req_leaf_id,
+            self.req_leaf_slot,
+            self.req_leaf_len,
+            self.req_num_leaves,
             self.batch_active,
             self.batch_parent,
             self.batch_depth,
             self.batch_anc_mask,
             self.batch_lag,
+            self.batch_leaf_id,
+            self.batch_leaf_slot,
+            self.batch_leaf_len,
+            self.batch_num_leaves,
+            self.batch_max_depth,
+            self.batch_pos_delta,
             n_active,
             HAS_ADMITTED=has_admitted,
+            HAS_QSL=has_qsl,
             MAX_REQS=self.max_reqs,
             MAX_Q=MAX_TREE_Q,
             MAX_LAG=MAX_TREE_LAG,
+            MAX_LEAVES=MAX_TREE_LEAVES,
+            MAX_POS_DELTA=MAX_TREE_POS_DELTA,
             num_warps=1,
         )
         self._pending_compact_check = True
 
     def clear_batch(self) -> None:
-        _clear_batch_tree_kernel[(1,)](self.batch_active, max_reqs=self.max_reqs, num_warps=1)
+        _clear_batch_tree_kernel[(1,)](
+            self.batch_active,
+            self.batch_pos_delta,
+            max_reqs=self.max_reqs,
+            max_pos_delta=MAX_TREE_POS_DELTA,
+            num_warps=1,
+        )
 
     def compact_winning_branch(
         self,

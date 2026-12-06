@@ -129,6 +129,10 @@ def _tree_build_kernel(
     req_depth_ptr,       # [MAX_TREE_REQS, 10] int32
     req_anc_mask_ptr,    # [MAX_TREE_REQS, 10] int32
     req_lag_ptr,         # [MAX_TREE_REQS, 10, 4] int32
+    req_leaf_id_ptr,     # [MAX_TREE_REQS, 10] int32
+    req_leaf_slot_ptr,   # [MAX_TREE_REQS, MAX_LEAVES, 10] int32
+    req_leaf_len_ptr,    # [MAX_TREE_REQS, MAX_LEAVES] int32
+    req_num_leaves_ptr,  # [MAX_TREE_REQS] int32
     fly_ctrl_ptr,        # [32] int64 fixed-address FLy control tensor
     inv_tau,             # fp32 = 1.0 / tau
     p0_max_branch,       # fp32: only branch when max(p0) < p0_max_branch (0.0 disables)
@@ -140,6 +144,7 @@ def _tree_build_kernel(
     WRITE_CONF: tl.constexpr,
     STRICT_ONLY: tl.constexpr,
     MAX_REQS: tl.constexpr,
+    MAX_LEAVES: tl.constexpr = 4,
 ):
     """1-warp register-only Best-First Q<=10 Tree Builder over DFlash-2's [K, 16, 16] scores.
 
@@ -192,6 +197,9 @@ def _tree_build_kernel(
     d_base = req_depth_ptr + req_state * 10
     a_base = req_anc_mask_ptr + req_state * 10
     l_base = req_lag_ptr + req_state * 40
+    li_base = req_leaf_id_ptr + req_state * 10
+    ls_base = req_leaf_slot_ptr + req_state * (4 * 10)
+    ll_base = req_leaf_len_ptr + req_state * 4
     tl.store(p_base + 0, -1)
     tl.store(d_base + 0, 0)
     tl.store(a_base + 0, 1)
@@ -199,18 +207,21 @@ def _tree_build_kernel(
     tl.store(l_base + 1, -1)
     tl.store(l_base + 2, -2)
     tl.store(l_base + 3, -3)
+    tl.store(li_base + 0, 0)
+    tl.store(ls_base + 0, 0)
+    tl.store(ll_base + 0, 1)
+    for b_init in tl.static_range(1, 4):
+        tl.store(ll_base + b_init, 0)
 
     if spine_len > 0:
         # Root-First Spine-Preserving Tree:
-        #   node 1 = c1 (top-1 root), node 2 = c2 (top-2 root),
-        #   nodes 3..(spine_len+1) = c1's greedy chain depths 2..spine_len,
-        #   node (spine_len+2)..tree_nodes = c2's greedy chain depths 2..
-        # Preserves deep primary runway for FLy while guaranteeing c2 is verified even under tight AV!
+        #   leaf 0 = [0, 1, 3, ..., spine_len+1]
+        #   leaf 1 = [0, 2, spine_len+2, ..., tree_nodes]
         c1_cand = tl.argmax(f_prob, axis=0).to(tl.int32)
         f_no1 = tl.where(f_idx == c1_cand, -1.0, f_prob)
         c2_cand = tl.argmax(f_no1, axis=0).to(tl.int32)
 
-        # Node 1: c1 (parent=0, depth=1)
+        # Node 1: c1 (parent=0, depth=1, leaf 0)
         tok1 = tl.load(candidate_ptr + (row * num_steps + 0) * top_k + c1_cand)
         tl.store(tokens_ptr + row * tokens_stride_0 + 0, tok1)
         tl.store(p_base + 1, 0)
@@ -220,8 +231,11 @@ def _tree_build_kernel(
         tl.store(l_base + 4 + 1, 0)
         tl.store(l_base + 4 + 2, -1)
         tl.store(l_base + 4 + 3, -2)
+        tl.store(li_base + 1, 0)
+        tl.store(ls_base + 1, 1)
+        l0_len = tl.full((), 2, tl.int32)
 
-        # Node 2: c2 (parent=0, depth=1)
+        # Node 2: c2 (parent=0, depth=1, leaf 1)
         tok2 = tl.load(candidate_ptr + (row * num_steps + 0) * top_k + c2_cand)
         tl.store(tokens_ptr + row * tokens_stride_0 + 1, tok2)
         tl.store(p_base + 2, 0)
@@ -231,6 +245,10 @@ def _tree_build_kernel(
         tl.store(l_base + 8 + 1, 0)
         tl.store(l_base + 8 + 2, -1)
         tl.store(l_base + 8 + 3, -2)
+        tl.store(li_base + 2, 1)
+        tl.store(ls_base + 10 + 0, 0)
+        tl.store(ls_base + 10 + 1, 2)
+        l1_len = tl.full((), 2, tl.int32)
 
         # Primary spine depths 2..spine_len -> nodes 3..(spine_len+1)
         prev_c = c1_cand
@@ -253,6 +271,9 @@ def _tree_build_kernel(
                 tl.store(l_base + n_idx * 4 + 1, prev_node)
                 tl.store(l_base + n_idx * 4 + 2, p_l1)
                 tl.store(l_base + n_idx * 4 + 3, p_l2)
+                tl.store(li_base + n_idx, 0)
+                tl.store(ls_base + (d + 1), n_idx)
+                l0_len = tl.full((), d + 2, tl.int32)
                 prev_c = nxt_c
                 prev_node = tl.full((), n_idx, tl.int32)
 
@@ -277,9 +298,15 @@ def _tree_build_kernel(
                 tl.store(l_base + n_idx * 4 + 1, prev_n2)
                 tl.store(l_base + n_idx * 4 + 2, p_l1)
                 tl.store(l_base + n_idx * 4 + 3, p_l2)
+                tl.store(li_base + n_idx, 1)
+                tl.store(ls_base + 10 + (d2 + 1), n_idx)
+                l1_len = tl.full((), d2 + 2, tl.int32)
                 prev_c2 = nxt_c
                 prev_n2 = tl.full((), n_idx, tl.int32)
 
+        tl.store(ll_base + 0, l0_len)
+        tl.store(ll_base + 1, l1_len)
+        tl.store(req_num_leaves_ptr + req_state, 2)
         for tail_idx in range(tree_nodes, num_steps):
             tl.store(tokens_ptr + row * tokens_stride_0 + tail_idx, 0)
             if WRITE_CONF:
@@ -290,10 +317,25 @@ def _tree_build_kernel(
     f_parent = tl.zeros([32], dtype=tl.int32)
     f_cand = f_idx.to(tl.int32)
 
+    # Track up to MAX_LEAVES=4 active root-to-leaf paths in registers
+    num_leaves = tl.full((), 1, tl.int32)
+    tip0 = tl.full((), 0, tl.int32)
+    tip1 = tl.full((), -1, tl.int32)
+    tip2 = tl.full((), -1, tl.int32)
+    tip3 = tl.full((), -1, tl.int32)
+    q16 = tl.arange(0, 16)
+
     prev_best_p = 1.0
     for node_idx in range(1, tree_nodes + 1):
-        best_p = tl.max(f_prob, axis=0)
-        best_slot = tl.argmax(f_prob, axis=0)
+        is_ext = (
+            (f_parent == tip0)
+            | ((num_leaves > 1) & (f_parent == tip1))
+            | ((num_leaves > 2) & (f_parent == tip2))
+            | ((num_leaves > 3) & (f_parent == tip3))
+        )
+        pick_prob = tl.where((num_leaves < MAX_LEAVES) | is_ext, f_prob, -1.0)
+        best_p = tl.max(pick_prob, axis=0)
+        best_slot = tl.argmax(pick_prob, axis=0)
         sel = f_idx == best_slot
         b_depth = tl.sum(tl.where(sel, f_depth, 0), axis=0)
         b_parent = tl.sum(tl.where(sel, f_parent, 0), axis=0)
@@ -316,6 +358,37 @@ def _tree_build_kernel(
         tl.store(l_base + node_idx * 4 + 1, b_parent)
         tl.store(l_base + node_idx * 4 + 2, p_lag1)
         tl.store(l_base + node_idx * 4 + 3, p_lag2)
+
+        # Assign leaf_id and maintain exact root-to-leaf path table leaf_slot[b, 0..depth]
+        ext_leaf = tl.where(
+            b_parent == tip0,
+            0,
+            tl.where(
+                (num_leaves > 1) & (b_parent == tip1),
+                1,
+                tl.where(
+                    (num_leaves > 2) & (b_parent == tip2),
+                    2,
+                    tl.where((num_leaves > 3) & (b_parent == tip3), 3, -1),
+                ),
+            ),
+        )
+        if ext_leaf >= 0:
+            my_leaf = ext_leaf
+        else:
+            my_leaf = num_leaves
+            num_leaves = num_leaves + 1
+            parent_leaf = tl.load(li_base + b_parent)
+            cp_mask = q16 <= b_depth
+            prefix_slots = tl.load(ls_base + parent_leaf * 10 + q16, mask=cp_mask, other=0)
+            tl.store(ls_base + my_leaf * 10 + q16, prefix_slots, mask=cp_mask)
+        tl.store(li_base + node_idx, my_leaf)
+        tl.store(ls_base + my_leaf * 10 + (b_depth + 1), node_idx)
+        tl.store(ll_base + my_leaf, b_depth + 2)
+        tip0 = tl.where(my_leaf == 0, node_idx, tip0)
+        tip1 = tl.where(my_leaf == 1, node_idx, tip1)
+        tip2 = tl.where(my_leaf == 2, node_idx, tip2)
+        tip3 = tl.where(my_leaf == 3, node_idx, tip3)
 
         # Write exact marginal survival ratio so AV cumprod == P(path[node_idx])
         if WRITE_CONF:
@@ -344,6 +417,7 @@ def _tree_build_kernel(
                     f_parent = tl.where(rep, node_idx, f_parent)
                     f_cand = tl.where(rep, cc, f_cand)
 
+    tl.store(req_num_leaves_ptr + req_state, num_leaves)
     # Clear tail slots beyond tree_nodes (when num_steps > 9) so AV caps tree at Q <= 10
     for tail_idx in range(tree_nodes, num_steps):
         tl.store(tokens_ptr + row * tokens_stride_0 + tail_idx, 0)
@@ -618,9 +692,11 @@ class DFlash2Speculator(DFlashSpeculator):
                 self.draft_token_confidence_probs[:num_reqs, k_active:].zero_()
         if __import__("os").environ.get("E22_DFLASH_TREE", "0") == "1":
             from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
+                MAX_TREE_LEAVES,
                 MAX_TREE_Q,
                 get_tree_state,
                 tree_max_bs,
+                tree_max_leaves,
                 tree_p0_max,
                 tree_spine_len,
                 tree_strict_only,
@@ -651,6 +727,10 @@ class DFlash2Speculator(DFlashSpeculator):
                 ts.req_depth,
                 ts.req_anc_mask,
                 ts.req_lag,
+                ts.req_leaf_id,
+                ts.req_leaf_slot,
+                ts.req_leaf_len,
+                ts.req_num_leaves,
                 _get_fly_ctrl_tensor(self.device),
                 1.0 / tree_tau(),
                 p0_gate,
@@ -662,6 +742,7 @@ class DFlash2Speculator(DFlashSpeculator):
                 WRITE_CONF=write_conf,
                 STRICT_ONLY=strict_only,
                 MAX_REQS=ts.max_reqs,
+                MAX_LEAVES=tree_max_leaves(),
                 num_warps=1,
             )
 
