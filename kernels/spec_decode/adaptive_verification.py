@@ -756,19 +756,27 @@ class AdaptiveVerificationManager:
                 admitted_cpu, self._admitted_drafts_event
             )
         if _E22_DFLASH_TREE:
-            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
+                get_tree_state,
+                tree_max_bs,
+                tree_strict_only,
+            )
 
             ts = get_tree_state(idx_mapping.device)
+            max_bs = tree_max_bs()
+            strict_ok = (not tree_strict_only()) or _e22_is_strict_active(self._always_strict)
             if (
-                num_reqs > 0
-                and num_tokens <= 80
+                strict_ok
+                and 0 < num_reqs <= max_bs
+                and num_tokens <= max_bs * 10
                 and int(num_non_draft_tokens.max()) == 1
             ):
-                ts.prepare_batch(idx_mapping, num_reqs, capacities)
+                ts.prepare_batch(idx_mapping, num_reqs, capacities, self.query_start_loc)
             else:
-                ts.clear_batch()
-                ts.needs_compact.zero_()
-                ts._pending_compact_check = False
+                if ts._pending_compact_check:
+                    ts.clear_batch()
+                    ts.needs_compact.zero_()
+                    ts._pending_compact_check = False
         return (
             self._cu_num_logits[: num_reqs + 1],
             self.query_start_loc,

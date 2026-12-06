@@ -633,7 +633,9 @@ def short_conv(
             block_t, block_c = _E22_SCONV_TILE_MID
     block_c = min(triton.next_power_of_2(channels), block_c)
     grid = (triton.cdiv(num_tokens, block_t), triton.cdiv(channels, block_c))
-    use_tree = _E22_DFLASH_TREE_PY and (num_tokens <= 80)
+    use_tree = _E22_DFLASH_TREE_PY and (
+        num_tokens <= int(__import__("os").environ.get("E22_DFLASH_TREE_MAX_BS", "2")) * 10
+    )
     if use_tree:
         from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
 
@@ -1156,7 +1158,9 @@ def attention_prologue(
         num_heads,
         2 + (0 if qr_tokens else qr_blocks),
     )
-    use_tree = _E22_DFLASH_TREE_PY and (num_tokens <= 80)
+    use_tree = _E22_DFLASH_TREE_PY and (
+        num_tokens <= int(__import__("os").environ.get("E22_DFLASH_TREE_MAX_BS", "2")) * 10
+    )
     if use_tree:
         from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
 
