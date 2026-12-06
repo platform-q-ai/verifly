@@ -58,13 +58,14 @@ def _tree_load_lags(
     tree_active_ptr,
     tree_lag_ptr,
     USE_TREE: tl.constexpr,
+    MAX_Q: tl.constexpr = 16,
 ):
     """Load tree_active and lags 1..3 ONCE per tile (lag 0 is always self / intra)."""
     if USE_TREE:
         tok = toff - qstart
-        t_act = (tl.load(tree_active_ptr + req, mask=valid, other=0) != 0) & (tok >= 0) & (tok < 10)
-        tok_c = tl.minimum(tl.maximum(tok, 0), 9)
-        base = tree_lag_ptr + req * 40 + tok_c * 4
+        t_act = (tl.load(tree_active_ptr + req, mask=valid, other=0) != 0) & (tok >= 0) & (tok < MAX_Q)
+        tok_c = tl.minimum(tl.maximum(tok, 0), MAX_Q - 1)
+        base = tree_lag_ptr + req * (MAX_Q * 4) + tok_c * 4
         p1 = tl.load(base + 1, mask=t_act, other=0)
         p2 = tl.load(base + 2, mask=t_act, other=0)
         p3 = tl.load(base + 3, mask=t_act, other=0)
@@ -343,6 +344,7 @@ def _conv(
     tree_active_ptr=None,
     tree_lag_ptr=None,
     USE_TREE: tl.constexpr = False,
+    MAX_Q: tl.constexpr = 16,
 ):
     """Store the current inputs to the cache; return `y` in fp32.
 
@@ -356,7 +358,7 @@ def _conv(
     req = tl.load(seq_idx_ptr + toff, mask=t_mask, other=0)
     qstart = tl.load(qstart_ptr + toff, mask=t_mask, other=0)
     t_act, p1, p2, p3 = _tree_load_lags(
-        toff, qstart, req, valid, tree_active_ptr, tree_lag_ptr, USE_TREE
+        toff, qstart, req, valid, tree_active_ptr, tree_lag_ptr, USE_TREE, MAX_Q
     )
     if CACHE_FIRST:
         tl.static_assert(W == 4 and dyn_ptr is None)
@@ -523,6 +525,7 @@ def _sconv_kernel(
     tree_active_ptr=None,
     tree_lag_ptr=None,
     USE_TREE: tl.constexpr = False,
+    MAX_Q: tl.constexpr = 16,
 ):
     if _E22B_PDL_CHAIN:
         tl.extra.cuda.gdc_launch_dependents()
@@ -572,6 +575,7 @@ def _sconv_kernel(
         tree_active_ptr=tree_active_ptr,
         tree_lag_ptr=tree_lag_ptr,
         USE_TREE=USE_TREE,
+        MAX_Q=MAX_Q,
     ).to(out_ptr.dtype.element_ty)
     offs = toff[:, None] * C + coff[None, :]
     mask = t_mask[:, None] & c_mask[None, :]
@@ -633,12 +637,18 @@ def short_conv(
             block_t, block_c = _E22_SCONV_TILE_MID
     block_c = min(triton.next_power_of_2(channels), block_c)
     grid = (triton.cdiv(num_tokens, block_t), triton.cdiv(channels, block_c))
-    use_tree = _E22_DFLASH_TREE_PY and (
-        num_tokens <= int(__import__("os").environ.get("E22_DFLASH_TREE_MAX_BS", "2")) * 10
-    )
-    if use_tree:
-        from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
+    max_tree_q = 16
+    use_tree = False
+    if _E22_DFLASH_TREE_PY:
+        from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
+            MAX_TREE_Q,
+            get_tree_state,
+            tree_max_batch_tokens,
+        )
 
+        max_tree_q = MAX_TREE_Q
+        use_tree = num_tokens <= tree_max_batch_tokens()
+    if use_tree:
         _ts = get_tree_state(cache.device)
         tree_active, tree_lag = _ts.batch_active, _ts.batch_lag
     else:
@@ -680,6 +690,7 @@ def short_conv(
         tree_active_ptr=tree_active,
         tree_lag_ptr=tree_lag,
         USE_TREE=use_tree,
+        MAX_Q=max_tree_q,
         num_warps=4,
         enable_fp_fusion=False,
         launch_pdl=True,
@@ -780,6 +791,7 @@ def _attn_prologue_kernel(
     tree_active_ptr=None,
     tree_lag_ptr=None,
     USE_TREE: tl.constexpr = False,
+    MAX_Q: tl.constexpr = 16,
 ):
     if _E22_PRO_PREWAIT:  # the K/V programs wait inside _conv, after loading their cached taps
         if FUSE_QR and tl.program_id(2) >= 2:
@@ -869,6 +881,7 @@ def _attn_prologue_kernel(
             tree_active_ptr=tree_active_ptr,
             tree_lag_ptr=tree_lag_ptr,
             USE_TREE=USE_TREE,
+            MAX_Q=MAX_Q,
         )
 
 
@@ -983,6 +996,7 @@ def _kv_conv_tile(
     tree_active_ptr=None,
     tree_lag_ptr=None,
     USE_TREE: tl.constexpr = False,
+    MAX_Q: tl.constexpr = 16,
 ):
     toff = tl.program_id(0) * BT + tl.arange(0, BT)
     head = tl.program_id(1)
@@ -1033,6 +1047,7 @@ def _kv_conv_tile(
         tree_active_ptr=tree_active_ptr,
         tree_lag_ptr=tree_lag_ptr,
         USE_TREE=USE_TREE,
+        MAX_Q=MAX_Q,
     )
     y = y.to(k_ptr.dtype.element_ty).to(tl.float32)
     sum_sq = tl.sum(y * y, axis=1)
@@ -1158,12 +1173,18 @@ def attention_prologue(
         num_heads,
         2 + (0 if qr_tokens else qr_blocks),
     )
-    use_tree = _E22_DFLASH_TREE_PY and (
-        num_tokens <= int(__import__("os").environ.get("E22_DFLASH_TREE_MAX_BS", "2")) * 10
-    )
-    if use_tree:
-        from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
+    max_tree_q = 16
+    use_tree = False
+    if _E22_DFLASH_TREE_PY:
+        from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
+            MAX_TREE_Q,
+            get_tree_state,
+            tree_max_batch_tokens,
+        )
 
+        max_tree_q = MAX_TREE_Q
+        use_tree = num_tokens <= tree_max_batch_tokens()
+    if use_tree:
         _ts = get_tree_state(cache.device)
         tree_active, tree_lag = _ts.batch_active, _ts.batch_lag
     else:
@@ -1234,6 +1255,7 @@ def attention_prologue(
         tree_active_ptr=tree_active,
         tree_lag_ptr=tree_lag,
         USE_TREE=use_tree,
+        MAX_Q=max_tree_q,
         num_warps=4,
         enable_fp_fusion=False,
         launch_pdl=True,

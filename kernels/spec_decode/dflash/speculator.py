@@ -563,13 +563,24 @@ class DFlashSpeculator(DraftModelSpeculator):
     ) -> int:
         # Context rows a captured draft step stores: sized to this graph's
         # own q_per_req (and optional global pure-decode cap) so 8s FLy q=4
-        # stays <= 32 instead of spilling to 64 rows.
+        # stays <= 32 instead of spilling to 64 rows. When Q<=16 tree mode is
+        # active on small bs, keep the target's Q<=16 context inside the FULL
+        # draft graph to avoid eager tail context KV launches on bs=1.
         if q_per_req is not None:
             k_eff = q_per_req - (0 if self.sample_from_anchor else 1)
             ctx_tokens = num_reqs * (k_eff + 1)
         else:
             max_k = max(self._all_ks_for_batch(num_reqs))
             ctx_tokens = num_reqs * (max_k + 1)
+        if _e22_os.environ.get("E22_DFLASH_TREE", "0") == "1":
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
+                tree_max_bs,
+                tree_max_q_for_bs,
+            )
+
+            if num_reqs <= tree_max_bs():
+                q_tree = min(self.num_speculative_steps + 1, tree_max_q_for_bs(num_reqs))
+                ctx_tokens = max(ctx_tokens, num_reqs * q_tree)
         if _E22_GRAPH_CTX_CAP > 0:
             ctx_tokens = min(ctx_tokens, _E22_GRAPH_CTX_CAP)
         return min(ctx_tokens, self.max_num_tokens)
@@ -675,7 +686,22 @@ class DFlashSpeculator(DraftModelSpeculator):
                 set_last_proposed_k,
             )
 
-            set_last_proposed_k(k_active)
+            proposed_k = k_active
+            if _e22_os.environ.get("E22_DFLASH_TREE", "0") == "1":
+                from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
+                    tree_max_bs,
+                    tree_max_q_for_bs,
+                    tree_strict_only,
+                )
+
+                if num_reqs <= tree_max_bs() and (
+                    not tree_strict_only() or _e22_is_strict_active(self._always_strict)
+                ):
+                    proposed_k = max(
+                        proposed_k,
+                        min(self.num_speculative_steps, tree_max_q_for_bs(num_reqs) - 1),
+                    )
+            set_last_proposed_k(proposed_k)
         num_query_tokens = num_reqs * q_per_req
         max_seq_len = input_batch.seq_lens_cpu_upper_bound[:num_reqs].max().item()
         self.draft_max_seq_len = min(max_seq_len + q_per_req, self.max_model_len)

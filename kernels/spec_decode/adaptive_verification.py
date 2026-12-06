@@ -852,6 +852,7 @@ class AdaptiveVerificationManager:
         if _E22_DFLASH_TREE:
             from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
                 get_tree_state,
+                tree_max_batch_tokens,
                 tree_max_bs,
                 tree_strict_only,
             )
@@ -862,7 +863,7 @@ class AdaptiveVerificationManager:
             if (
                 strict_ok
                 and 0 < num_reqs <= max_bs
-                and num_tokens <= max_bs * 10
+                and num_tokens <= tree_max_batch_tokens()
                 and int(num_non_draft_tokens.max()) == 1
             ):
                 ts.prepare_batch(idx_mapping, num_reqs, capacities, self.query_start_loc)

@@ -116,6 +116,8 @@ def _rel_attention_kernel(
     TreeNumLeaves=None,
     TreeMaxDepth=None,
     USE_TREE: tl.constexpr = False,
+    MAX_Q: tl.constexpr = 16,
+    MAX_LEAVES: tl.constexpr = 4,
 ):
     if _E22B_PDL_CHAIN:
         # E22 track B: PDL-launched; the K/V rows of this step come from the prologue, so wait for it.
@@ -196,7 +198,7 @@ def _rel_attention_kernel(
     b_num_leaves = tl.zeros((), tl.int32)
     tree_blk_lo = past // BLOCK_N
     if USE_TREE:
-        is_tree = (tl.load(TreeActive + req) != 0) & (q_len <= 10)
+        is_tree = (tl.load(TreeActive + req) != 0) & (q_len <= MAX_Q)
     if DRAFT:
         pos = tl.zeros([BLOCK_M], tl.int32) + seqlen_k - 1
         pos_lo = seqlen_k - 1
@@ -206,10 +208,10 @@ def _rel_attention_kernel(
         pos_lo = past + first_tok
         pos_hi = past + tl.minimum(first_tok + TOKENS, q_len) - 1
         if USE_TREE:
-            tok_c = tl.minimum(tl.maximum(tok, 0), 9)
-            td = tl.load(TreeDepth + req * 10 + tok_c, mask=row_valid & is_tree, other=0)
+            tok_c = tl.minimum(tl.maximum(tok, 0), MAX_Q - 1)
+            td = tl.load(TreeDepth + req * MAX_Q + tok_c, mask=row_valid & is_tree, other=0)
             tok_depth = tl.where(is_tree, td, tok)
-            row_leaf = tl.load(TreeLeafId + req * 10 + tok_c, mask=row_valid & is_tree, other=0)
+            row_leaf = tl.load(TreeLeafId + req * MAX_Q + tok_c, mask=row_valid & is_tree, other=0)
             b_num_leaves = tl.load(TreeNumLeaves + req)
             b_max_depth = tl.load(TreeMaxDepth + req)
             pos = past + tok_depth
@@ -299,15 +301,17 @@ def _rel_attention_kernel(
                 keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
                 for b in range(b_num_leaves):
                     row_in_b = row_valid & (row_leaf == b)
-                    b_len = tl.load(TreeLeafLen + req * 4 + b)
+                    b_len = tl.load(TreeLeafLen + req * MAX_LEAVES + b)
                     if (tl.sum(row_in_b.to(tl.int32), axis=0) > 0) & (
                         n * BLOCK_N < past + b_len
                     ):
                         b_key_valid = keys < (past + b_len)
                         in_t = (keys >= past) & b_key_valid
-                        d_off = tl.minimum(tl.maximum(keys - past, 0), 9)
+                        d_off = tl.minimum(tl.maximum(keys - past, 0), MAX_Q - 1)
                         slot_j = tl.load(
-                            TreeLeafSlot + req * 40 + b * 10 + d_off, mask=in_t, other=0
+                            TreeLeafSlot + req * (MAX_LEAVES * MAX_Q) + b * MAX_Q + d_off,
+                            mask=in_t,
+                            other=0,
                         )
                         phys_keys = tl.where(in_t, past + slot_j, keys)
                         page = tl.load(
@@ -457,6 +461,12 @@ def rel_attention(
     pf_opt = max_query_len > 32 and block_m >= 64
     if pf_opt:
         block_m = 32
+    elif (not draft) and max_query_len <= 16 and block_m == 64:
+        # Keep BLOCK_M=32, BLOCK_N=128 for Q=11..16 decode/tree verify so
+        # (a) online-softmax BLOCK_N=128 stays 0-ULP bit-exact vs Q=1..10 linear decode, and
+        # (b) 4s/8s varlen decode batches (q_len<=8) keep identical BLOCK_M=32, BLOCK_N=128
+        #     with m_tile=1 exiting immediately on first_tok >= q_len.
+        block_m = 32
     tokens_per_tile = block_m // group
     num_reqs = cache_seqlens.shape[0]
     grid = (
@@ -472,16 +482,21 @@ def rel_attention(
     else:
         assert out.is_contiguous() and lse.is_contiguous()
         out_strides = (0, 0, 0, 0)
-    use_tree = (
-        _E22_DFLASH_TREE_PY
-        and (not draft)
-        and (not pf_opt)
-        and (max_query_len <= 10)
-        and (num_tokens <= int(__import__("os").environ.get("E22_DFLASH_TREE_MAX_BS", "2")) * 10)
-    )
-    if use_tree:
-        from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
+    max_tree_q = 16
+    max_tree_leaves = 4
+    use_tree = False
+    if _E22_DFLASH_TREE_PY and (not draft) and (not pf_opt):
+        from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
+            MAX_TREE_LEAVES,
+            MAX_TREE_Q,
+            get_tree_state,
+            tree_max_batch_tokens,
+        )
 
+        max_tree_q = MAX_TREE_Q
+        max_tree_leaves = MAX_TREE_LEAVES
+        use_tree = (max_query_len <= MAX_TREE_Q) and (num_tokens <= tree_max_batch_tokens())
+    if use_tree:
         _ts = get_tree_state(q.device)
         tree_active = _ts.batch_active
         tree_depth = _ts.batch_depth
@@ -535,6 +550,8 @@ def rel_attention(
         TreeNumLeaves=tree_num_leaves,
         TreeMaxDepth=tree_max_depth,
         USE_TREE=use_tree,
+        MAX_Q=max_tree_q,
+        MAX_LEAVES=max_tree_leaves,
         num_warps=4 if pf_opt else (8 if block_m >= 128 else 4),
         num_stages=3 if pf_opt else 2,
         launch_pdl=_E22B_PDL_CHAIN_PY,
