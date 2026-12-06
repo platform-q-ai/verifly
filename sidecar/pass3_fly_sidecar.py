@@ -37,6 +37,7 @@ _STATE_LOCK = threading.Lock()
 _RISK_BUF: torch.Tensor | None = None
 _SCORER: "_Pass3Scorer | None" = None
 _FLY_CTRL: torch.Tensor | None = None  # [32] int64 on GPU (2x 128B cache lines)
+_CTRL_STREAM: torch.cuda.Stream | None = None  # dedicated non-capturing stream for HTTP writes
 _AUTO_BRAKE_CFG: torch.Tensor | None = None  # [2] fp32: [thresh, tokens] on GPU
 _AUTO_BRAKE_ENABLED = False
 _ALL_STRICT = False
@@ -230,8 +231,8 @@ class _Pass3Scorer(nn.Module):
     def score_b3(self, b3: torch.Tensor) -> torch.Tensor:
         """Project centered B3 hidden state at Layer 17 Pass 3 (no clone/cat/mul)."""
         m = b3.shape[0]
-        if self._triton_kernels is not None and b3.is_cuda and 0 < m <= 32 and b3.stride(-1) == 1:
-            mp = 16 if m <= 16 else 32
+        if self._triton_kernels is not None and b3.is_cuda and 0 < m <= 64 and b3.stride(-1) == 1:
+            mp = 16 if m <= 16 else (32 if m <= 32 else 64)
             nk = self.in_half // 384  # 6 for K=2304
             part = torch.empty((nk, mp, 256), device=b3.device, dtype=torch.float32)
             self._triton_kernels[0][(16, nk)](
@@ -349,7 +350,7 @@ def _start_http_sidecar(port: int) -> None:
                 return
 
             if self.path == "/reset":
-                global _ALL_STRICT
+                global _ALL_STRICT, _CTRL_STREAM
                 buf.zero_()
                 if _FLY_CTRL is not None and data.get("reset_fly", False):
                     _FLY_CTRL.zero_()
@@ -371,11 +372,21 @@ def _start_http_sidecar(port: int) -> None:
                 else:
                     self._send_json(400, {"error": "provide until_pos (int) or strict (bool)"})
                     return
-                ctrl[_IDX_START] = start_pos
-                ctrl[_IDX_UNTIL] = until_pos
-                _ALL_STRICT = (start_pos == 0 and until_pos >= _MAX_POS)
-                if data.get("reset_counters", False):
-                    ctrl[_IDX_SUPPRESSED : _IDX_AUTO_BRAKE + 1].zero_()
+                with _STATE_LOCK:
+                    pair = torch.tensor([start_pos, until_pos], dtype=torch.int64, device=ctrl.device)
+                    if ctrl.is_cuda:
+                        if _CTRL_STREAM is None:
+                            _CTRL_STREAM = torch.cuda.Stream(device=ctrl.device)
+                        with torch.cuda.stream(_CTRL_STREAM):
+                            ctrl[_IDX_START : _IDX_UNTIL + 1].copy_(pair, non_blocking=True)
+                            if data.get("reset_counters", False):
+                                ctrl[_IDX_SUPPRESSED : _IDX_AUTO_BRAKE + 1].zero_()
+                        _CTRL_STREAM.synchronize()
+                    else:
+                        ctrl[_IDX_START : _IDX_UNTIL + 1].copy_(pair)
+                        if data.get("reset_counters", False):
+                            ctrl[_IDX_SUPPRESSED : _IDX_AUTO_BRAKE + 1].zero_()
+                    _ALL_STRICT = (start_pos == 0 and until_pos >= _MAX_POS)
                 self._send_json(200, {
                     "ok": True,
                     "strict_start_pos": start_pos,
@@ -502,7 +513,7 @@ def install_pass3_hook() -> None:
         nocopy = loop_mod._E22_PASS_NOCOPY and core.start % self.block_size == 0
         self._e22_nocopy = False
 
-        score_this_step = _SCORE_PREFILL or num_tokens <= 32
+        score_this_step = _SCORE_PREFILL or num_tokens <= 64
         h_b3: torch.Tensor | None = None
         last_core_layer = core.stop - 1
         last_pass_idx = num_passes - 1

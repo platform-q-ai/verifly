@@ -22,6 +22,7 @@ in-place copy `slot[d] = slot[n_d]` therefore never overwrites an unread source 
 from __future__ import annotations
 
 import os
+from collections import OrderedDict
 from typing import Any
 
 import torch
@@ -100,7 +101,7 @@ def _prepare_batch_tree_kernel(
     req_idx = tl.load(idx_mapping_ptr + r)
     admitted = tl.load(num_admitted_ptr + r) if HAS_ADMITTED else 1
     active = 0
-    if req_idx >= 0 and req_idx < MAX_REQS and admitted > 0:
+    if req_idx >= 0 and req_idx < MAX_REQS and admitted > 0 and admitted < MAX_Q:
         active = tl.load(req_active_ptr + req_idx)
     tl.store(batch_active_ptr + r, active)
     if active != 0:
@@ -244,9 +245,10 @@ class DFlashTreeState:
         # Registered target model & lazily cached 4D cache owner modules
         self._target_model: Any = None
         self._cache_owners: list[tuple[str, Any]] | None = None
-        self._all_cache_meta_cache: dict[tuple[Any, ...], tuple[Any, ...]] = {}
-        self._aux_meta_cache: dict[tuple[Any, ...], tuple[Any, ...]] = {}
+        self._all_cache_meta_cache: OrderedDict[tuple[Any, ...], tuple[Any, ...]] = OrderedDict()
+        self._aux_meta_cache: OrderedDict[tuple[Any, ...], tuple[Any, ...]] = OrderedDict()
         self._logged_compact_groups = False
+        self._pending_compact_check = False
 
     def register_target_model(self, target_model: Any) -> None:
         self._target_model = target_model
@@ -312,6 +314,7 @@ class DFlashTreeState:
         self.needs_compact.zero_()
         if num_reqs <= 0:
             self.clear_batch()
+            self._pending_compact_check = False
             return
         n_active = min(num_reqs, self.max_reqs)
         has_admitted = num_admitted_drafts is not None
@@ -336,6 +339,7 @@ class DFlashTreeState:
             MAX_LAG=MAX_TREE_LAG,
             num_warps=1,
         )
+        self._pending_compact_check = True
 
     def clear_batch(self) -> None:
         _clear_batch_tree_kernel[(1,)](self.batch_active, max_reqs=self.max_reqs, num_warps=1)
@@ -349,9 +353,15 @@ class DFlashTreeState:
     ) -> None:
         """Compact target KV caches, target ConvState caches, and aux_hidden_states
         along each request's winning tree path (no-op on GPU when primary branch won)."""
-        if num_reqs <= 0 or attn_metadata is None or not isinstance(attn_metadata, dict):
+        if not self._pending_compact_check:
+            return
+        self._pending_compact_check = False
+        if num_reqs <= 0:
             return
         n_active = min(num_reqs, self.max_reqs)
+        if attn_metadata is None or not isinstance(attn_metadata, dict):
+            self.needs_compact[:n_active].zero_()
+            return
         caches = self._collect_layer_caches()
         if caches:
             items: list[tuple[torch.Tensor, torch.Tensor]] = []
@@ -376,7 +386,9 @@ class DFlashTreeState:
             if items:
                 key = tuple(key_parts)
                 meta = self._all_cache_meta_cache.get(key)
-                if meta is None:
+                if meta is not None:
+                    self._all_cache_meta_cache.move_to_end(key)
+                else:
                     c_list = [c for c, _ in items]
                     sm_list = [sm for _, sm in items]
                     esizes = [c.element_size() for c in c_list]
@@ -392,8 +404,9 @@ class DFlashTreeState:
                     max_u32 = max((c.shape[3] * es) // 4 for c, es in zip(c_list, esizes))
                     block_u32 = max(64, triton.next_power_of_2(max_u32))
                     meta = (len(c_list), ptrs, s_blk, s_h, s_n, n_h, blk_sz, row_u32, slot_ptrs, max_slots, block_u32)
-                    if len(self._all_cache_meta_cache) < 64:
-                        self._all_cache_meta_cache[key] = meta
+                    self._all_cache_meta_cache[key] = meta
+                    if len(self._all_cache_meta_cache) > 64:
+                        self._all_cache_meta_cache.popitem(last=False)
                     if not self._logged_compact_groups:
                         self._logged_compact_groups = True
                         try:
@@ -432,13 +445,16 @@ class DFlashTreeState:
                 d = valid_aux[0].shape[1]
                 akey = tuple((a.data_ptr(), a.stride(0), a.shape[0], a.shape[1]) for a in valid_aux)
                 ameta = self._aux_meta_cache.get(akey)
-                if ameta is None:
+                if ameta is not None:
+                    self._aux_meta_cache.move_to_end(akey)
+                else:
                     a_ptrs = torch.tensor([a.data_ptr() for a in valid_aux], dtype=torch.int64, device=self.device)
                     a_strides = torch.tensor([a.stride(0) for a in valid_aux], dtype=torch.int64, device=self.device)
                     a_max_tok = torch.tensor([a.shape[0] for a in valid_aux], dtype=torch.int32, device=self.device)
                     ameta = (len(valid_aux), a_ptrs, a_strides, a_max_tok, d, triton.next_power_of_2(d))
-                    if len(self._aux_meta_cache) < 64:
-                        self._aux_meta_cache[akey] = ameta
+                    self._aux_meta_cache[akey] = ameta
+                    if len(self._aux_meta_cache) > 64:
+                        self._aux_meta_cache.popitem(last=False)
                 n_aux, a_ptrs, a_strides, a_max_tok, ad, block_d = ameta
                 _compact_aux_batch_kernel[(n_aux, n_active)](
                     a_ptrs,

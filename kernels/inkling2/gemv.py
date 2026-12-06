@@ -10,7 +10,13 @@ import numpy as _e22_np
 from triton.language.extra import libdevice as _e22_libdevice
 
 MAX_M = int(__import__("os").environ.get("E22_GEMV_MAX_M", "16"))
-assert MAX_M in (16, 32), f"E22_GEMV_MAX_M must be 16 or 32, got {MAX_M}"
+assert MAX_M in (16, 32, 64), f"E22_GEMV_MAX_M must be 16, 32, or 64, got {MAX_M}"
+DRAFT_MAX_M = int(__import__("os").environ.get("E22_DRAFT_GEMV_MAX_M", str(MAX_M)))
+assert DRAFT_MAX_M in (16, 32, 64), f"E22_DRAFT_GEMV_MAX_M must be 16, 32, or 64, got {DRAFT_MAX_M}"
+
+
+def _e22_mp(m: int) -> int:
+    return 16 if m <= 16 else (32 if m <= 32 else 64)
 _BN, _BK = 32, 256
 from vllm.models.inkling2.nvidia.ops.e22b_flags import PDL as _E22B_PDL
 from vllm.models.inkling2.nvidia.ops.e22b_flags import PDL_CHAIN as _E22B_PDL_CHAIN_PY
@@ -287,7 +293,7 @@ def _e22_fp8_splitk_config(n: int, k: int, m: int = 1) -> tuple[int, int, int, i
         return None
     if n <= 1024:
         bn = 32
-        bk = 256 if k >= 2048 else 128
+        bk = 128 if m > 32 else (256 if k >= 2048 else 128)
         n_tiles = triton.cdiv(n, bn)
         k_tiles = triton.cdiv(k, bk)
         max_sk = min(k_tiles, 16, max(1, _SM120_NUM_SMS // max(n_tiles, 1)))
@@ -368,6 +374,11 @@ _E22_FP8_TILES = int(_E22_FP8_TILES)
 def _e22_fp8_config(n: int, k: int, m: int = 1) -> tuple[int, int, int, int]:
     """(BN, BK, warps, stages) from host/gemv_bench.py on the 5090; E22_FP8_TILES=2 adds the row count
     (r2/gemv_tune.py): the N <= 3072 shapes take BN 16, and above 16 rows the large ones take BN 64 / BK 128."""
+    if m > 32:
+        # MP=64: keep A(64x128 bf16 = 16KB) + B(128x64 fp8 = 8KB) well within 100KB SMEM.
+        if n <= 3072:
+            return 32, 128, 4, 3
+        return 64, 128, 4, 3
     if _E22_FP8_DFLASH_OPT and m > 16:
         if n == 6144 and k == 2304:  # DFlash2 qkv_proj at 4-stream: 1.42x faster!
             return 32, 256, 2, 3
@@ -401,7 +412,8 @@ def sm12x_bf16_gemv(
     lead = x.shape[:-1]
     x2 = x.reshape(-1, x.shape[-1])
     m, k = x2.shape
-    assert m <= MAX_M
+    is_target = weight.untyped_storage().data_ptr() in _E22_TARGET_FULL_PTRS
+    assert m <= (MAX_M if is_target else DRAFT_MAX_M)
     n = weight.shape[0]
     if out is None:
         out = torch.empty((m, n), device=x.device, dtype=out_dtype or x.dtype)
@@ -425,7 +437,7 @@ def sm12x_bf16_gemv(
                     n,
                     BN=bn,
                     BK=bk,
-                    MP=16 if m <= 16 else 32,
+                    MP=_e22_mp(m),
                     SPLIT_K=split_k,
                     num_warps=warps,
                     num_stages=stages,
@@ -464,7 +476,7 @@ def sm12x_bf16_gemv(
                 HAS_BIAS=bias is not None,
                 BN=bn,
                 BK=bk,
-                MP=16 if m <= 16 else 32,
+                MP=_e22_mp(m),
                 PF=(
                     (min(_E22_PDL_LINES, triton.next_power_of_2(triton.cdiv(k, 128))) if _E22_PDL_LINES
                      else triton.next_power_of_2(triton.cdiv(k, 128)))
@@ -493,8 +505,8 @@ def sm12x_bf16_gemv(
             out.stride(0),
             HAS_BIAS=bias is not None,
             BN=_BN,
-            BK=_BK,
-            MP=16 if m <= 16 else 32,
+            BK=128 if m > 32 else _BK,
+            MP=_e22_mp(m),
             PF=(
                 triton.next_power_of_2(triton.cdiv(k, 64))
                 if _E22B_PDL and weight.stride(1) == 1 and 2 * n * k <= _PF_MAX_BYTES
@@ -514,6 +526,9 @@ def sm12x_bf16_gemv(
 def use_sm12x_bf16_gemv(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> bool:
+    is_full = _e22_full_entry(weight) is not None
+    is_target = weight.untyped_storage().data_ptr() in _E22_TARGET_FULL_PTRS
+    m_cap = MAX_M if is_target else DRAFT_MAX_M
     return (
         x.is_cuda
         and weight.device == x.device
@@ -522,8 +537,8 @@ def use_sm12x_bf16_gemv(
         and weight.ndim == 2
         and x.shape[-1] == weight.shape[1]
         and x.stride(-1) == 1
-        and (weight.stride(-1) == 1 or _e22_full_entry(weight) is not None)
-        and 0 < x.numel() // x.shape[-1] <= MAX_M
+        and (weight.stride(-1) == 1 or is_full)
+        and 0 < x.numel() // x.shape[-1] <= m_cap
         and (
             bias is None
             or (
@@ -684,7 +699,7 @@ def e22_gemv3(xs, weight, row_ranges):
         out.stride(0),
         BN=_BN,
         BK=_BK,
-        MP=16 if m <= 16 else 32,
+        MP=_e22_mp(m),
         # Track B's per-launch prefetch rule, on each segment's own matrix size (all three are far below it).
         PF=(
             triton.next_power_of_2(triton.cdiv(k, 64))
@@ -703,6 +718,7 @@ _E22_FP8_PREFILL = __import__("os").environ.get("E22_FP8_PREFILL", "w8a8")
 assert _E22_FP8_PREFILL in ("w8a8", "w8"), f"E22_FP8_PREFILL must be w8a8 or w8, got {_E22_FP8_PREFILL!r}"
 # sentinel storage data_ptr -> (codes uint8 [rows_pad, K], fp32 scales [rows_pad], sentinel, rows)
 _E22_FULL: dict = {}
+_E22_TARGET_FULL_PTRS: set[int] = set()
 _E22_FULL_DONE = [False]
 _E22_CUTLASS = []  # [bool] FP8 MMA available, once probed
 _E22_FULL_ALLOW = {
@@ -806,7 +822,9 @@ def e22_fp8_finalize(*models) -> None:
         bf16_bytes += p.numel() * 2
         fp8_bytes += codes.numel() + 4 * scale.numel() + 2 * rows
         p.data = sentinel
-        _E22_FULL[sentinel.untyped_storage().data_ptr()] = (codes, scale, sentinel, rows)
+        ptr = sentinel.untyped_storage().data_ptr()
+        _E22_FULL[ptr] = (codes, scale, sentinel, rows)
+        _E22_TARGET_FULL_PTRS.add(ptr)
     torch.cuda.synchronize()
     gc.collect()
     torch.cuda.empty_cache()
@@ -941,7 +959,9 @@ def e22_fp8_linear(x, weight, bias=None, out_dtype=None, out=None, softcap=0.0):
         x2 = x2.contiguous()
     m = x2.shape[0]
     dtype = out.dtype if out is not None else (out_dtype or x.dtype)
-    if out is None and m <= MAX_M:
+    is_target = weight.untyped_storage().data_ptr() in _E22_TARGET_FULL_PTRS
+    m_cap = MAX_M if is_target else DRAFT_MAX_M
+    if out is None and m <= m_cap:
         return sm12x_bf16_gemv(x2, weight, bias, out_dtype=dtype, softcap=softcap).view(*lead, n)
     if softcap:  # E22_HEAD_SOFTCAP outside the GEMV: LogitsProcessor's ops
         y = e22_fp8_linear(x, weight, bias, out_dtype, out)
@@ -1112,7 +1132,7 @@ def _e22_gemv3_fp8(xs, weight, row_ranges):
         out.stride(0),
         BN=bn,
         BK=bk,
-        MP=16 if m <= 16 else 32,
+        MP=_e22_mp(m),
         USE_PDL=_E22_FP8_PDL,
         PF=min(_E22_PDL_LINES, triton.next_power_of_2(triton.cdiv(k, 128))) if _E22_FP8_PDL else 0,
         num_warps=warps,

@@ -53,6 +53,20 @@ _E22_MAX_CAPS_STRICT = tuple(
     int(v) for v in _e22_os.environ["E22_AV_MAX_CAPS_STRICT"].split(",")
 ) if _e22_os.environ.get("E22_AV_MAX_CAPS_STRICT", "").strip() else _E22_DFLASH_AUTO_K_STRICT
 assert all(v >= 1 for v in _E22_MAX_CAPS_STRICT), _E22_MAX_CAPS_STRICT
+_E22_MAX_TOTAL_TOKENS = int(_e22_os.environ.get("E22_AV_MAX_TOTAL_TOKENS", "0") or "0")
+_E22_MAX_TOTAL_TOKENS_STRICT = (
+    int(_e22_os.environ["E22_AV_MAX_TOTAL_TOKENS_STRICT"])
+    if _e22_os.environ.get("E22_AV_MAX_TOTAL_TOKENS_STRICT", "").strip()
+    else _E22_MAX_TOTAL_TOKENS
+)
+_E22_DFLASH_TREE = _e22_os.environ.get("E22_DFLASH_TREE", "0") == "1"
+_E22_LAST_PROPOSED_K: int | None = None
+
+
+def set_last_proposed_k(k: int) -> None:
+    """Record the exact k_active drafted by propose() for record_confidences()."""
+    global _E22_LAST_PROPOSED_K
+    _E22_LAST_PROPOSED_K = int(k)
 
 
 def _e22_is_strict_active(always_strict: bool) -> bool:
@@ -475,17 +489,23 @@ class AdaptiveVerificationManager:
         self._stale_idx, write_idx = ready_idx, self._stale_idx
 
         self._confidence_probs[input_batch.idx_mapping] = confidence_probs[:num_reqs]
-        strict_now = _e22_is_strict_active(self._always_strict)
-        auto_k_sched = (
-            _E22_DFLASH_AUTO_K_STRICT
-            if (strict_now and _E22_DFLASH_AUTO_K_STRICT)
-            else _E22_DFLASH_AUTO_K
-        )
-        if auto_k_sched:
-            k_drafted = min(
-                auto_k_sched[min(max(num_reqs, 1), len(auto_k_sched)) - 1],
-                self.num_speculative_steps,
-            )
+        if _E22_DFLASH_AUTO_K or _E22_DFLASH_AUTO_K_STRICT:
+            if _E22_LAST_PROPOSED_K is not None:
+                k_drafted = min(max(_E22_LAST_PROPOSED_K, 1), self.num_speculative_steps)
+            else:
+                strict_now = _e22_is_strict_active(self._always_strict)
+                auto_k_sched = (
+                    _E22_DFLASH_AUTO_K_STRICT
+                    if (strict_now and _E22_DFLASH_AUTO_K_STRICT)
+                    else _E22_DFLASH_AUTO_K
+                )
+                if auto_k_sched:
+                    k_drafted = min(
+                        auto_k_sched[min(max(num_reqs, 1), len(auto_k_sched)) - 1],
+                        self.num_speculative_steps,
+                    )
+                else:
+                    k_drafted = self.num_speculative_steps
             self._last_drafted_k[input_batch.idx_mapping_np[:num_reqs]] = k_drafted
         write_slot = self._stale_confidences[write_idx]
         write_slot.gpu.copy_(self._confidence_probs)
@@ -550,6 +570,18 @@ class AdaptiveVerificationManager:
             int(eff_scheduled.sum()),
             max(0, self._max_total_logits - num_reqs * self.num_bonus_tokens),
         )
+        max_total_tokens = (
+            _E22_MAX_TOTAL_TOKENS_STRICT if strict_now else _E22_MAX_TOTAL_TOKENS
+        )
+        if (
+            max_total_tokens > 0
+            and num_reqs > 0
+            and int(num_non_draft_tokens.max()) == 1
+        ):
+            max_draft_budget = min(
+                max_draft_budget,
+                max(0, max_total_tokens - num_non_draft_tokens_total),
+            )
         scores = scores[:max_draft_budget]
         draft_cost_ms, verify_cost_ms = self.cost_tables
         num_sampling_requests = np.count_nonzero(
@@ -723,12 +755,20 @@ class AdaptiveVerificationManager:
             admitted_drafts = AdmittedDraftCounts(
                 admitted_cpu, self._admitted_drafts_event
             )
-        if __import__("os").environ.get("E22_DFLASH_TREE", "0") == "1":
+        if _E22_DFLASH_TREE:
             from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
 
-            get_tree_state(idx_mapping.device).prepare_batch(
-                idx_mapping, num_reqs, capacities
-            )
+            ts = get_tree_state(idx_mapping.device)
+            if (
+                num_reqs > 0
+                and num_tokens <= 80
+                and int(num_non_draft_tokens.max()) == 1
+            ):
+                ts.prepare_batch(idx_mapping, num_reqs, capacities)
+            else:
+                ts.clear_batch()
+                ts.needs_compact.zero_()
+                ts._pending_compact_check = False
         return (
             self._cu_num_logits[: num_reqs + 1],
             self.query_start_loc,
