@@ -967,6 +967,7 @@ def _prepare_dflash_inputs_kernel(
     max_model_len,
     cp_rank,
     num_reqs,
+    num_target_tokens,
     SAMPLE_FROM_ANCHOR: tl.constexpr,
     PAD_SLOT_ID: tl.constexpr,
     CP_SIZE: tl.constexpr,
@@ -1054,13 +1055,14 @@ def _prepare_dflash_inputs_kernel(
         local_ctx_slot,
         PAD_SLOT_ID,
     )
-    # Stored over the full [0, num_ctx) span while the loads above are masked to
-    # [0, num_valid_ctx): the rejected suffix rows in between get position 0 and
-    # PAD_SLOT_ID. That is intentional — those rows write no KV and their
-    # positions are never consumed, but the span must stay fully initialized so
-    # a replayed graph cannot observe a stale value from an earlier batch.
-    tl.store(out_context_positions_ptr + ctx_start + j, ctx_pos, mask=is_ctx)
-    tl.store(out_context_slot_mapping_ptr + ctx_start + j, ctx_slot, mask=is_ctx)
+    # Stored over the full [0, num_ctx) span — and for the final request, also
+    # through [num_ctx, num_target_tokens) when GPU Fresh-AV trims cu_num_logits
+    # below input_batch.num_tokens — while the loads above are masked to
+    # [0, num_valid_ctx): rejected / trimmed suffix rows get position 0 and
+    # PAD_SLOT_ID so a replayed context graph never writes stale draft KV slots.
+    is_ctx_write = is_ctx | ((req_idx == num_reqs - 1) & (ctx_start + j < num_target_tokens))
+    tl.store(out_context_positions_ptr + ctx_start + j, ctx_pos, mask=is_ctx_write)
+    tl.store(out_context_slot_mapping_ptr + ctx_start + j, ctx_slot, mask=is_ctx_write)
 
     # --- Query positions / input_ids / slots ---
     query_pos = last_valid_pos + 1 + query_off
@@ -1213,6 +1215,7 @@ def prepare_dflash_inputs(
         max_model_len,
         cp_rank,
         num_reqs,
+        input_batch.num_tokens,
         SAMPLE_FROM_ANCHOR=sample_from_anchor,
         PAD_SLOT_ID=PAD_SLOT_ID,
         CP_SIZE=cp_size,

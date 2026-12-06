@@ -425,16 +425,18 @@ def _e22_cert_reduce_2sided_kernel(L_2SIDED, L_EXACT, NUM_CTAS, CHUNK: tl.conste
 
 @triton.jit
 def _e22_cert_filter_subs_kernel(
-    SUB_UB, L_EXACT, CAND_SUBS, N_CAND,
-    M, NUM_SUBS, MAX_CAND_SUBS,
+    SUB_UB, L_EXACT, CAND_SUBS, N_CAND, CU_NUM_LOGITS,
+    M, NUM_SUBS, MAX_CAND_SUBS, NUM_REQS,
     BLOCK_S: tl.constexpr,
+    USE_CU_LIM: tl.constexpr = False,
 ):
-    """Scan SUB_UB[m, s] >= L_EXACT[m] (union over m=0..M-1) and compact surviving sub-blocks."""
+    """Scan SUB_UB[m, s] >= L_EXACT[m] (union over active rows) and compact surviving sub-blocks."""
     pid = tl.program_id(0)
     s = pid * BLOCK_S + tl.arange(0, BLOCK_S)
     sm = s < NUM_SUBS
     surv = tl.zeros((BLOCK_S,), tl.int1)
-    for m in range(M):
+    m_lim = tl.minimum(M, tl.load(CU_NUM_LOGITS + NUM_REQS).to(tl.int32)) if USE_CU_LIM else M
+    for m in range(m_lim):
         lm = tl.load(L_EXACT + m)
         ub = tl.load(SUB_UB + m.to(tl.int64) * NUM_SUBS + s, mask=sm, other=-1e30)
         surv = surv | (ub >= lm)
@@ -1840,9 +1842,9 @@ class CertW4FP8Head:
         # Stage 2b: Filter surviving sub-blocks into compact GPU list CAND_SUBS
         block_s = 256
         _e22_cert_filter_subs_kernel[(triton.cdiv(self.num_subs, block_s),)](
-            self._sub_ub, self._l_exact, self._cand_subs, self._n_cand,
-            m, self.num_subs, self.max_cand_subs,
-            BLOCK_S=block_s, num_warps=4,
+            self._sub_ub, self._l_exact, self._cand_subs, self._n_cand, self._n_cand,
+            m, self.num_subs, self.max_cand_subs, 0,
+            BLOCK_S=block_s, USE_CU_LIM=False, num_warps=4,
         )
 
         # Stage 3: Unified Sparse FP8 Tensor-Core GEMV (with automatic CUDA-Graph-safe full-FP8 fallback)
@@ -1981,10 +1983,11 @@ class CertW4FP8Head:
             and self._use_draft_gap
             and (not use_tree or use_tree_no_fly)
         )
+        use_cu_lim = os.environ.get("E22_AV_GPU_FRESH", "0") == "1" and num_reqs == 1
         _e22_cert_filter_subs_kernel[(triton.cdiv(self.num_subs, block_s),)](
-            self._sub_ub, self._l_exact, self._cand_subs, self._n_cand,
-            m, self.num_subs, self.max_cand_subs,
-            BLOCK_S=block_s, num_warps=4,
+            self._sub_ub, self._l_exact, self._cand_subs, self._n_cand, cu_num_logits,
+            m, self.num_subs, self.max_cand_subs, num_reqs,
+            BLOCK_S=block_s, USE_CU_LIM=use_cu_lim, num_warps=4,
         )
         if fly_window_size > 0 and not use_draft_gap:
             sp_p2_k4 = self._p2_ctas * 4
@@ -2400,6 +2403,10 @@ def _install_sample_hook() -> None:
 
     def _patched_sample(self, hidden_states, input_batch, grammar_output):
         global _CERT_FAST_PATH_CALLS
+        if os.environ.get("E22_AV_GPU_FRESH", "0") == "1" and input_batch.num_tokens <= 16:
+            from vllm.models.inkling2.nvidia.ops.moe import get_active_tokens_buf
+
+            get_active_tokens_buf(hidden_states.device).fill_(65536)
         lm = self.model.get_language_model() if hasattr(self.model, "get_language_model") else self.model
         cert_head = getattr(lm, "_e22_cert_head", None)
         all_strict = (
@@ -2511,7 +2518,8 @@ def install_cert_head_hooks() -> None:
 
         def _capturing_quant_w4t(weight: torch.Tensor, group: int, bn: int = 64):
             packed, scales = orig_q_w4t(weight, group, bn)
-            _CAPTURED_W4T["entry"] = (packed, scales, int(group), int(bn))
+            if weight.shape[0] >= 100_000:
+                _CAPTURED_W4T["entry"] = (packed, scales, int(group), int(bn))
             return packed, scales
 
         dflash_mod._e22_quantize_w4t = _capturing_quant_w4t

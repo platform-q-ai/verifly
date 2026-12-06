@@ -60,6 +60,7 @@ _E22_MAX_TOTAL_TOKENS_STRICT = (
     else _E22_MAX_TOTAL_TOKENS
 )
 _E22_DFLASH_TREE = _e22_os.environ.get("E22_DFLASH_TREE", "0") == "1"
+_E22_AV_GPU_FRESH = _e22_os.environ.get("E22_AV_GPU_FRESH", "0") == "1"
 _E22_LAST_PROPOSED_K: int | None = None
 
 
@@ -133,6 +134,51 @@ def _e22_av_locs_kernel(
     q = tl.arange(0, BLOCK_Q)
     tl.store(Qsl + q, tl.where(q == 0, 0, num_tokens).to(Qsl.dtype.element_ty), (q == 0) | ((q > num_reqs) & (q < qsl_len)))
     tl.store(Qsl + 1 + r, qs.to(Qsl.dtype.element_ty), rm)
+
+
+@triton.jit(do_not_specialize=["k_drafted", "av_min", "threshold", "qsl_len"])
+def _e22_gpu_fresh_av_bs1_kernel(
+    ConfProbs,
+    conf_stride,
+    IdxMapping,
+    Cap,
+    CuLogits,
+    Qsl,
+    ActiveTokens,
+    k_drafted,
+    av_min,
+    threshold,
+    qsl_len,
+    NUM_STEPS: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+):
+    """1-warp Zero-Sync GPU Fresh-AV for bs=1 pure decode.
+
+    Reads fresh per-slot confidences on GPU, computes exact survival prefix count
+    above `threshold` clamped to [av_min, k_drafted], and updates Cap, CuLogits,
+    Qsl, and ActiveTokens (for GPU-masked MoE routing) with zero host sync.
+    """
+    req_slot = tl.load(IdxMapping).to(tl.int64)
+    surv = tl.full((), 1.0, tl.float32)
+    admitted = tl.full((), 0, tl.int32)
+    for step in tl.static_range(NUM_STEPS):
+        if step < k_drafted:
+            p = tl.load(ConfProbs + req_slot * conf_stride + step)
+            surv = surv * p
+            admitted += (surv >= threshold).to(tl.int32)
+    min_cap = tl.minimum(av_min, k_drafted)
+    admitted = tl.minimum(tl.maximum(admitted, min_cap), k_drafted)
+    q_fresh = admitted + 1
+    tl.store(Cap, admitted.to(Cap.dtype.element_ty))
+    tl.store(CuLogits, 0)
+    tl.store(CuLogits + 1, q_fresh.to(CuLogits.dtype.element_ty))
+    q = tl.arange(0, BLOCK_Q)
+    tl.store(
+        Qsl + q,
+        tl.where(q == 0, 0, q_fresh).to(Qsl.dtype.element_ty),
+        q < qsl_len,
+    )
+    tl.store(ActiveTokens, q_fresh.to(tl.int32))
 
 
 @triton.jit(do_not_specialize=["num_reqs", "draft_budget"])
@@ -330,8 +376,9 @@ class AdaptiveVerificationManager:
         # Largest cudagraph-captured token count; above it nothing pads.
         self._cudagraph_limit = 0
         self._batch_budget: (
-            tuple[dict[str, int], dict[str, int], int, int] | None
+            tuple[dict[str, int], dict[str, int], int, int, float | None] | None
         ) = None
+        self._fresh_av_was_active = False
         max_num_reqs = req_states.max_num_reqs
         # Tracks the actual number of drafts proposed for each request slot on
         # its most recent step so batch-size shrink transitions (e.g. bs=4 -> 1)
@@ -615,7 +662,20 @@ class AdaptiveVerificationManager:
         )
         threshold = (thresh_sched[min(max(num_reqs, 1), len(thresh_sched)) - 1] if thresh_sched
                      else _E22_THRESHOLD)  # E22 patch 61: by batch size
-        if threshold is not None:  # E22 Track A: Ingine-style threshold budget
+        fresh_thresh: float | None = None
+        if (
+            _E22_AV_GPU_FRESH
+            and num_reqs == 1
+            and int(num_non_draft_tokens[0]) == 1
+            and int(eff_scheduled[0]) >= 2
+            and threshold is not None
+            and max_draft_budget >= int(eff_scheduled[0])
+        ):
+            # Zero-Sync GPU Fresh-AV: always replay the full k_drafted+1 graph on CPU
+            # and dynamically trim to fresh GPU confidences inside reallocate_drafts().
+            draft_budget = int(eff_scheduled[0])
+            fresh_thresh = float(threshold)
+        elif threshold is not None:  # E22 Track A: Ingine-style threshold budget
             above = (survival_probability >= threshold) & valid
             per_req = np.maximum(above.sum(axis=1), np.minimum(_E22_MIN, eff_scheduled))
             draft_budget = min(int(per_req.sum()), max_draft_budget)
@@ -626,6 +686,7 @@ class AdaptiveVerificationManager:
             num_non_draft_tokens_per_req,
             draft_budget,
             raw_scheduled_sum,
+            fresh_thresh,
         )
         return sum(num_non_draft_tokens_per_req.values()) + draft_budget
 
@@ -643,7 +704,7 @@ class AdaptiveVerificationManager:
         """
         batch_budget = self._batch_budget
         assert batch_budget is not None
-        _, _, draft_budget, _ = batch_budget
+        _, _, draft_budget, _, _ = batch_budget
         num_drafts = int(num_draft_tokens_per_req.sum())
         if draft_budget == num_drafts:
             return num_scheduled_tokens, cu_num_logits_np
@@ -682,6 +743,7 @@ class AdaptiveVerificationManager:
             num_non_draft_tokens_per_req,
             draft_budget,
             raw_scheduled_sum,
+            fresh_thresh,
         ) = batch_budget
         num_reqs = idx_mapping.shape[0]
         scheduled_drafts = np.fromiter(
@@ -700,47 +762,79 @@ class AdaptiveVerificationManager:
         # capacities enters holding each request's valid draft count (the kernel
         # uses it to bound eligible slots) and leaves holding the admitted count.
         capacities = self._batch_draft_capacity[:num_reqs]
-        if draft_budget == 0:
-            capacities.zero_()
-        else:
-            async_tensor_h2d(scheduled_drafts, out=capacities)
-            if draft_budget < int(scheduled_drafts.sum()):
-                assign_draft_token_budget(
-                    self._confidence_probs,
-                    idx_mapping,
-                    capacities,
-                    draft_budget,
-                    self._draft_survival,
-                )
-                # Equal totals alone do not ensure identical request boundaries.
-                get_tp_group().broadcast(capacities, src=0)
-
-        num_non_draft_tokens_gpu = self._num_non_draft_tokens[:num_reqs]
         qsl_len = self.query_start_loc.shape[0]
-        if _E22_AV_LOCS and 0 < num_reqs <= 1024 and qsl_len <= 4096:
-            if num_reqs > 1:
-                async_tensor_h2d(num_non_draft_tokens, out=num_non_draft_tokens_gpu)
-            _e22_av_locs_kernel[(1,)](
-                capacities, num_non_draft_tokens_gpu, self._cu_num_logits, self.query_start_loc,
-                num_reqs, int(num_non_draft_tokens[0]), self.num_bonus_tokens, num_tokens, qsl_len,
-                ND_SCALAR=num_reqs == 1, BLOCK_R=triton.next_power_of_2(num_reqs),
-                BLOCK_Q=triton.next_power_of_2(qsl_len), num_warps=1,
+        if (
+            fresh_thresh is not None
+            and num_reqs == 1
+            and qsl_len <= 4096
+            and self.num_bonus_tokens == 1
+        ):
+            from vllm.models.inkling2.nvidia.ops.moe import get_active_tokens_buf
+
+            active_buf = get_active_tokens_buf(idx_mapping.device)
+            _e22_gpu_fresh_av_bs1_kernel[(1,)](
+                self._confidence_probs,
+                self._confidence_probs.stride(0),
+                idx_mapping,
+                capacities,
+                self._cu_num_logits,
+                self.query_start_loc,
+                active_buf,
+                int(scheduled_drafts[0]),
+                _E22_MIN,
+                float(fresh_thresh),
+                qsl_len,
+                NUM_STEPS=self.num_speculative_steps,
+                BLOCK_Q=triton.next_power_of_2(qsl_len),
+                num_warps=1,
             )
+            self._fresh_av_was_active = True
         else:
-            async_tensor_h2d(num_non_draft_tokens, out=num_non_draft_tokens_gpu)
-            self._cu_num_logits[:1].zero_()
-            torch.cumsum(
-                capacities + self.num_bonus_tokens,
-                dim=0,
-                out=self._cu_num_logits[1 : num_reqs + 1],
-            )
-            self.query_start_loc[:1].zero_()
-            torch.cumsum(
-                capacities + num_non_draft_tokens_gpu,
-                dim=0,
-                out=self.query_start_loc[1 : num_reqs + 1],
-            )
-            self.query_start_loc[num_reqs + 1 :].fill_(num_tokens)
+            if _E22_AV_GPU_FRESH and self._fresh_av_was_active:
+                from vllm.models.inkling2.nvidia.ops.moe import get_active_tokens_buf
+
+                get_active_tokens_buf(idx_mapping.device).fill_(65536)
+                self._fresh_av_was_active = False
+            if draft_budget == 0:
+                capacities.zero_()
+            else:
+                async_tensor_h2d(scheduled_drafts, out=capacities)
+                if draft_budget < int(scheduled_drafts.sum()):
+                    assign_draft_token_budget(
+                        self._confidence_probs,
+                        idx_mapping,
+                        capacities,
+                        draft_budget,
+                        self._draft_survival,
+                    )
+                    # Equal totals alone do not ensure identical request boundaries.
+                    get_tp_group().broadcast(capacities, src=0)
+
+            num_non_draft_tokens_gpu = self._num_non_draft_tokens[:num_reqs]
+            if _E22_AV_LOCS and 0 < num_reqs <= 1024 and qsl_len <= 4096:
+                if num_reqs > 1:
+                    async_tensor_h2d(num_non_draft_tokens, out=num_non_draft_tokens_gpu)
+                _e22_av_locs_kernel[(1,)](
+                    capacities, num_non_draft_tokens_gpu, self._cu_num_logits, self.query_start_loc,
+                    num_reqs, int(num_non_draft_tokens[0]), self.num_bonus_tokens, num_tokens, qsl_len,
+                    ND_SCALAR=num_reqs == 1, BLOCK_R=triton.next_power_of_2(num_reqs),
+                    BLOCK_Q=triton.next_power_of_2(qsl_len), num_warps=1,
+                )
+            else:
+                async_tensor_h2d(num_non_draft_tokens, out=num_non_draft_tokens_gpu)
+                self._cu_num_logits[:1].zero_()
+                torch.cumsum(
+                    capacities + self.num_bonus_tokens,
+                    dim=0,
+                    out=self._cu_num_logits[1 : num_reqs + 1],
+                )
+                self.query_start_loc[:1].zero_()
+                torch.cumsum(
+                    capacities + num_non_draft_tokens_gpu,
+                    dim=0,
+                    out=self.query_start_loc[1 : num_reqs + 1],
+                )
+                self.query_start_loc[num_reqs + 1 :].fill_(num_tokens)
 
         admitted_drafts = None
         if self._copy_admitted_drafts_to_host and (

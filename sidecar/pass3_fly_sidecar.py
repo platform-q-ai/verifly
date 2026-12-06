@@ -139,13 +139,17 @@ def _get_triton_kernels() -> tuple[Any, Any] | None:
     @triton.jit
     def _pass3_tail_fused_kernel(
         Part_b3, Part_fin, LnW, LnB, W2T, B2, W3, B3_scalar, Out, Pos, RiskBuf,
-        FlyCtrl, AutoBrakeCfg,
+        FlyCtrl, AutoBrakeCfg, ActiveTokens,
         M, MAX_POS, MP: tl.constexpr, NK: tl.constexpr,
         WRITE_OUT: tl.constexpr, SCATTER_BUF: tl.constexpr, CHECK_AB: tl.constexpr,
+        USE_ACTIVE_LIM: tl.constexpr = False,
     ):
         row = tl.program_id(0)
         if row >= M:
             return
+        if USE_ACTIVE_LIM:
+            if row >= tl.load(ActiveTokens):
+                return
         c256 = tl.arange(0, 256)
         h1 = tl.zeros((256,), tl.float32)
         for k in tl.static_range(NK):
@@ -263,6 +267,7 @@ class _Pass3Scorer(nn.Module):
         return_risks: bool = True,
         fly_ctrl: torch.Tensor | None = None,
         auto_brake_cfg: torch.Tensor | None = None,
+        active_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Fuse centered Final projection + LayerNorm + GELU + Linear2 + GELU + Linear3 + sigmoid + NaN-safe risk scatter + optional GPU auto-brake."""
         if h_b3.ndim == 3 and self._triton_kernels is not None:
@@ -282,13 +287,15 @@ class _Pass3Scorer(nn.Module):
             buf_ptr = risk_buf if scatter else self.b2_f32
             fc_ptr = fly_ctrl if check_ab else self.b2_f32
             ab_ptr = auto_brake_cfg if check_ab else self.b2_f32
+            act_ptr = active_tokens if active_tokens is not None else self.b2_f32
             self._triton_kernels[1][(m,)](
                 h_b3, part_fin,
                 self.ln_w_f32, self.ln_b_f32, self.w2_t_f32, self.b2_f32,
                 self.w3_f32, self.b3_scalar, out, pos_ptr, buf_ptr,
-                fc_ptr, ab_ptr,
+                fc_ptr, ab_ptr, act_ptr,
                 m, _MAX_POS, MP=mp, NK=nk,
-                WRITE_OUT=return_risks, SCATTER_BUF=scatter, CHECK_AB=check_ab, num_warps=4,
+                WRITE_OUT=return_risks, SCATTER_BUF=scatter, CHECK_AB=check_ab,
+                USE_ACTIVE_LIM=active_tokens is not None, num_warps=4,
             )
             return out if return_risks else None
         h1 = torch.addmm(h_b3, fin.to(torch.bfloat16) - self.mean_fin, self.w1_fin_t)
@@ -636,6 +643,11 @@ def install_pass3_hook() -> None:
 
         # Score [B3, Final] purely on GPU (folded BF16 Tensor Cores + fused NaN-safe risk scatter
         # + fused runtime-toggleable GPU auto-brake, 0 extra launches, 100% CUDA-graph safe)
+        active_buf = None
+        if os.environ.get("E22_AV_GPU_FRESH", "0") == "1" and num_tokens <= 16:
+            from vllm.models.inkling2.nvidia.ops.moe import get_active_tokens_buf
+
+            active_buf = get_active_tokens_buf(out.device)
         if h_b3 is not None and _SCORER is not None and _RISK_BUF is not None:
             _SCORER.finish(
                 h_b3,
@@ -645,7 +657,12 @@ def install_pass3_hook() -> None:
                 return_risks=False,
                 fly_ctrl=_FLY_CTRL,
                 auto_brake_cfg=_AUTO_BRAKE_CFG,
+                active_tokens=active_buf,
             )
+        if active_buf is not None:
+            # Always reset active_tokens at the end of a T<=16 target forward (inside CUDAGraph)
+            # so a subsequent prefill or multi-stream step can never observe a stale bs=1 mask.
+            active_buf.fill_(65536)
 
         if self.aux_hidden_state_layers:
             if sink is not None:

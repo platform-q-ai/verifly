@@ -443,10 +443,10 @@ def bmm(
     if _E22_MOE_CUDA_SM120 and row_scale is not None and plan.tile in (8, 16) and n == 2304 and k in (2304, 1152):
         use_cuda = (
             _E22_MOE_CUDA_SCOPE == "all"
-            or (_E22_MOE_CUDA_SCOPE == "tile16_only" and plan.tile == 16)
-            or (_E22_MOE_CUDA_SCOPE == "tile16_p1_only" and plan.tile == 16 and projection == 1)
+            or (_E22_MOE_CUDA_SCOPE == "tile16_only" and plan.tile == 16 and plan.max_ctas >= 96)
+            or (_E22_MOE_CUDA_SCOPE == "tile16_p1_only" and plan.tile == 16 and plan.max_ctas >= 96 and projection == 1)
             or (_E22_MOE_CUDA_SCOPE == "p1_only" and projection == 1)
-            or (_E22_MOE_CUDA_SCOPE == "tile16_and_p1" and (plan.tile == 16 or projection == 1))
+            or (_E22_MOE_CUDA_SCOPE == "tile16_and_p1" and ((plan.tile == 16 and plan.max_ctas >= 96) or projection == 1))
         )
         if use_cuda:
             from .moe_sm120_cuda import bmm_cuda_nvfp4
