@@ -17,6 +17,19 @@ _E22_ROUTE_TILES = __import__("os").environ.get("E22_ROUTE_TILES", "0")
 assert _E22_ROUTE_TILES in ("0", "1"), f"E22_ROUTE_TILES must be 0 or 1, got {_E22_ROUTE_TILES!r}"
 _E22_ROUTE_TILES = _E22_ROUTE_TILES == "1"
 
+_E22_AV_GPU_FRESH = __import__("os").environ.get("E22_AV_GPU_FRESH", "0") == "1"
+_E22_ACTIVE_TOKENS_BUF: dict[int, torch.Tensor] = {}
+
+
+def get_active_tokens_buf(device: torch.device) -> torch.Tensor:
+    """Fixed-address 1-element int32 GPU tensor bounding active tokens for Zero-Sync Fresh-AV."""
+    key = device.index if device.index is not None else 0
+    buf = _E22_ACTIVE_TOKENS_BUF.get(key)
+    if buf is None:
+        buf = torch.tensor([65536], dtype=torch.int32, device=device)
+        _E22_ACTIVE_TOKENS_BUF[key] = buf
+    return buf
+
 from .block_scales import _scale_offsets
 from .linear import _k_group_tile, _prefetch_k_group_tile, k_group_partials
 from .mxfp8 import _mxfp8_block, _store_mxfp8_block
@@ -598,6 +611,7 @@ def _fused_route_kernel(
     Partials,
     ExpertBounds,
     Padding,
+    ActiveTokens,
     Counters,
     Masks,
     Src2Dst,
@@ -666,6 +680,10 @@ def _fused_route_kernel(
         padding = None
         if Padding is not None:
             padding = tl.load(Padding + tokens)
+        if ActiveTokens is not None:
+            active_t = tl.load(ActiveTokens).to(tl.int64)
+            pad_dead = tokens >= active_t
+            padding = pad_dead if padding is None else (padding | pad_dead)
         quantized = _quantize_x(X, token.to(tl.int64), H, NVFP4, HEAD, TAIL)
         _spin_until(Counters + _ROUTERS_DONE, ROUTERS)
         logits, keys, top = _top_keys(
@@ -956,6 +974,7 @@ def route(
             (groups, tokens, experts), dtype=torch.float32, device=device
         )
         routers = triton.cdiv(experts, block_n) * groups
+        active_toks = get_active_tokens_buf(device) if _E22_AV_GPU_FRESH else None
         # Token programs wait for the router programs: launch all co-resident.
         _fused_route_kernel[(routers + tokens,)](
             x,
@@ -964,6 +983,7 @@ def route(
             partials,
             expert_bounds,
             is_padding,
+            active_toks,
             counters,
             counts,
             *outputs,

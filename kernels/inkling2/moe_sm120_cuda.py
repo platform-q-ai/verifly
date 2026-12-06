@@ -196,6 +196,8 @@ nvfp4_nonpers_k256_kernel(
         acc[na][0] = 0.0f; acc[na][1] = 0.0f; acc[na][2] = 0.0f; acc[na][3] = 0.0f;
     }
 
+    constexpr bool PREFETCH_TAIL = HAS_TAIL_128 && (TILE == 16);
+
     #pragma unroll 1
     for (int ks = 0; ks < K256_STEPS; ++ks) {
         uint4 w0_nxt[N_ATOMS], w1_nxt[N_ATOMS];
@@ -209,6 +211,14 @@ nvfp4_nonpers_k256_kernel(
                 w1_nxt[na]  = ld_cs_v4(W_rows[na] + w_off_n + 16);
                 ws0_nxt[na] = ld_cs_v2(WS_rows[na] + ws_off_n);
                 ws1_nxt[na] = ld_cs_v2(WS_rows[na] + ws_off_n + 2);
+            }
+        } else if constexpr (PREFETCH_TAIL) {
+            constexpr int w_off_t = K256_STEPS * 32;
+            constexpr int ws_off_t = K256_STEPS * 4;
+            #pragma unroll
+            for (int na = 0; na < N_ATOMS; ++na) {
+                w0_nxt[na]  = ld_cs_v4(W_rows[na] + w_off_t);
+                ws0_nxt[na] = ld_cs_v2(WS_rows[na] + ws_off_t);
             }
         }
 
@@ -255,6 +265,12 @@ nvfp4_nonpers_k256_kernel(
                 ws0_cur[na] = ws0_nxt[na];
                 ws1_cur[na] = ws1_nxt[na];
             }
+        } else if constexpr (PREFETCH_TAIL) {
+            #pragma unroll
+            for (int na = 0; na < N_ATOMS; ++na) {
+                w0_cur[na]  = w0_nxt[na];
+                ws0_cur[na] = ws0_nxt[na];
+            }
         }
     }
 
@@ -263,10 +279,18 @@ nvfp4_nonpers_k256_kernel(
         constexpr int ws_off = K256_STEPS * 4;
         uint4 wt[N_ATOMS];
         uint2 wst[N_ATOMS];
-        #pragma unroll
-        for (int na = 0; na < N_ATOMS; ++na) {
-            wt[na]  = ld_cs_v4(W_rows[na] + w_off);
-            wst[na] = ld_cs_v2(WS_rows[na] + ws_off);
+        if constexpr (PREFETCH_TAIL) {
+            #pragma unroll
+            for (int na = 0; na < N_ATOMS; ++na) {
+                wt[na]  = w0_cur[na];
+                wst[na] = ws0_cur[na];
+            }
+        } else {
+            #pragma unroll
+            for (int na = 0; na < N_ATOMS; ++na) {
+                wt[na]  = ld_cs_v4(W_rows[na] + w_off);
+                wst[na] = ld_cs_v2(WS_rows[na] + ws_off);
+            }
         }
         uint4 av0 = row0_valid ? ld_nc_v4(A_row0 + w_off) : make_uint4(0, 0, 0, 0);
         uint32_t a0_0, a2_0, a0_1, a2_1;
@@ -408,7 +432,7 @@ def _load_ext():
     os.environ["TORCH_CUDA_ARCH_LIST"] = "12.0a"
     try:
         return load_inline(
-            name="verifly_nvfp4_sm120_v2",
+            name="verifly_nvfp4_sm120_v3",
             cpp_sources=_CPP_SRC,
             cuda_sources=_CUDA_SRC,
             functions=["nvfp4_expert_gemm_sm120"],
