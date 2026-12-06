@@ -29,6 +29,8 @@ from vllm.models.inkling2.nvidia.ops.e22b_flags import PDL as _E22B_PDL
 from vllm.models.inkling2.nvidia.ops.e22b_flags import PDL_CHAIN as _E22B_PDL_CHAIN_PY
 from vllm.models.inkling2.nvidia.ops.e22b_flags import PDL_CHAIN_CX as _E22B_PDL_CHAIN
 
+_E22_DFLASH_TREE_PY = __import__("os").environ.get("E22_DFLASH_TREE", "0") == "1"
+
 # The query tile of tml_fa4 that shears the relative logits.
 _SHEAR_TILE = tl.constexpr(128)
 
@@ -106,6 +108,10 @@ def _rel_attention_kernel(
     MODE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    TreeActive=None,
+    TreeDepth=None,
+    TreeAncMask=None,
+    USE_TREE: tl.constexpr = False,
 ):
     if _E22B_PDL_CHAIN:
         # E22 track B: PDL-launched; the K/V rows of this step come from the prologue, so wait for it.
@@ -180,6 +186,11 @@ def _rel_attention_kernel(
     row_valid = (rows < TOKENS * G) & (tok < q_len)
     head = kv_head * G + rows % G
     token = (q_start + tok).to(tl.int64)
+    is_tree = False
+    tok_depth = tok
+    tok_anc = tl.zeros([BLOCK_M], tl.int32)
+    if USE_TREE:
+        is_tree = (tl.load(TreeActive + req) != 0) & (q_len <= 10)
     if DRAFT:
         pos = tl.zeros([BLOCK_M], tl.int32) + seqlen_k - 1
         pos_lo = seqlen_k - 1
@@ -188,6 +199,14 @@ def _rel_attention_kernel(
         pos = past + tok
         pos_lo = past + first_tok
         pos_hi = past + tl.minimum(first_tok + TOKENS, q_len) - 1
+        if USE_TREE:
+            tok_c = tl.minimum(tl.maximum(tok, 0), 9)
+            td = tl.load(TreeDepth + req * 10 + tok_c, mask=row_valid & is_tree, other=0)
+            tok_depth = tl.where(is_tree, td, tok)
+            tok_anc = tl.load(TreeAncMask + req * 10 + tok_c, mask=row_valid & is_tree, other=0)
+            pos = past + tok_depth
+            pos_lo = tl.where(is_tree, past, pos_lo)
+            pos_hi = tl.where(is_tree, seqlen_k - 1, pos_hi)
     # Visible key blocks of the tile, split `split` taking every
     # `num_splits`-th of them.
     n_lo = 0
@@ -207,6 +226,8 @@ def _rel_attention_kernel(
         tile_end = tl.minimum((tok // _SHEAR_TILE + 1) * _SHEAR_TILE, q_len)
         rel_base = (past + tile_end + 127) // 128 * 128 - E_PAD
         rel_row = Rel + token * stride_rel_t + head * E_PAD - rel_base
+        if USE_TREE:
+            rel_row = rel_row + tl.where(is_tree, tok - tok_depth, 0)
 
     qk_scale = softmax_scale * LOG2E
     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
@@ -231,14 +252,33 @@ def _rel_attention_kernel(
                 other=0.0,
             ).to(q.dtype)
         s = tl.dot(q, k) * qk_scale
-        dist = pos[:, None] - keys[None, :]
-        visible = (dist >= 0) & key_valid[None, :]
-        if WINDOW > 0:
-            visible &= dist < WINDOW
-        if not DRAFT:
-            in_extent = visible & (dist < E) & row_valid[:, None]
-            bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
-            s += bias.to(tl.float32) * LOG2E
+        if USE_TREE:
+            in_tree = is_tree & (keys >= past)
+            k_j = tl.minimum(tl.maximum(keys - past, 0), 9)
+            k_depth = tl.load(TreeDepth + req * 10 + k_j, mask=in_tree & key_valid, other=0)
+            key_lpos = tl.where(in_tree, past + k_depth, keys)
+            dist = pos[:, None] - key_lpos[None, :]
+            tree_vis = tl.where(
+                in_tree[None, :],
+                ((tok_anc[:, None] >> k_j[None, :]) & 1) != 0,
+                True,
+            )
+            visible = tree_vis & (dist >= 0) & key_valid[None, :]
+            if WINDOW > 0:
+                visible &= dist < WINDOW
+            if not DRAFT:
+                in_extent = visible & (dist < E) & row_valid[:, None]
+                bias = tl.load(rel_row[:, None] + key_lpos[None, :], mask=in_extent, other=0.0)
+                s += bias.to(tl.float32) * LOG2E
+        else:
+            dist = pos[:, None] - keys[None, :]
+            visible = (dist >= 0) & key_valid[None, :]
+            if WINDOW > 0:
+                visible &= dist < WINDOW
+            if not DRAFT:
+                in_extent = visible & (dist < E) & row_valid[:, None]
+                bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
+                s += bias.to(tl.float32) * LOG2E
         s = tl.where(visible, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
@@ -370,6 +410,14 @@ def rel_attention(
     else:
         assert out.is_contiguous() and lse.is_contiguous()
         out_strides = (0, 0, 0, 0)
+    use_tree = _E22_DFLASH_TREE_PY and (not draft) and (not pf_opt) and (max_query_len <= 10)
+    if use_tree:
+        from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
+
+        _ts = get_tree_state(q.device)
+        tree_active, tree_depth, tree_anc = _ts.batch_active, _ts.batch_depth, _ts.batch_anc_mask
+    else:
+        tree_active = tree_depth = tree_anc = q
     _rel_attention_kernel[grid](
         q,
         key_cache,
@@ -405,6 +453,10 @@ def rel_attention(
         MODE=mode,
         BLOCK_M=block_m,
         BLOCK_N=64 if (pf_opt or block_m >= 128) else 128 if block_m <= 32 else 64,
+        TreeActive=tree_active,
+        TreeDepth=tree_depth,
+        TreeAncMask=tree_anc,
+        USE_TREE=use_tree,
         num_warps=4 if pf_opt else (8 if block_m >= 128 else 4),
         num_stages=3 if pf_opt else 2,
         launch_pdl=_E22B_PDL_CHAIN_PY,

@@ -908,6 +908,219 @@ def _rejection_kernel(
 
 
 @triton.jit
+def _tree_rejection_kernel(
+    sampled_ptr,
+    sampled_stride,
+    rejected_steps_ptr,
+    target_logits_ptr,
+    target_logits_stride,
+    target_local_argmax_ptr,
+    target_local_argmax_stride,
+    target_local_max_ptr,
+    target_local_max_stride,
+    draft_sampled_ptr,
+    cu_num_logits_ptr,
+    idx_mapping_ptr,
+    temp_ptr,
+    pos_ptr,
+    fly_entropy_ptr,
+    fly_entropy_threshold,
+    fly_ctrl_ptr,
+    batch_active_ptr,
+    batch_parent_ptr,
+    win_path_ptr,
+    win_len_ptr,
+    needs_compact_ptr,
+    vocab_num_blocks,
+    PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+    FLY_WINDOW_SIZE: tl.constexpr,
+    TREE_NO_FLY: tl.constexpr = True,
+    MAX_Q: tl.constexpr = 10,
+):
+    """Exact Q<=10 Tree Verification rejection sampler (greedy Strict KL=0.00 + Dynamic FLy).
+
+    Runs only for requests with batch_active[req_idx] != 0 and temp == 0.0; other
+    requests leave _rejection_kernel's output untouched and set needs_compact = 0.
+    """
+    req_idx = tl.program_id(0)
+    active = tl.load(batch_active_ptr + req_idx)
+    if active == 0:
+        tl.store(needs_compact_ptr + req_idx, 0)
+        tl.store(win_len_ptr + req_idx, 0)
+        return
+    req_state_idx = tl.load(idx_mapping_ptr + req_idx).to(tl.int64)
+    temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    if temp > 0.0:
+        tl.store(needs_compact_ptr + req_idx, 0)
+        tl.store(win_len_ptr + req_idx, 0)
+        return
+
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    end_idx = tl.load(cu_num_logits_ptr + req_idx + 1).to(tl.int64)
+    num_draft_tokens = end_idx - start_idx - 1
+    if num_draft_tokens <= 0 or num_draft_tokens >= MAX_Q:
+        tl.store(needs_compact_ptr + req_idx, 0)
+        tl.store(win_len_ptr + req_idx, 0)
+        return
+
+    p_base = batch_parent_ptr + req_idx * MAX_Q
+    w_base = win_path_ptr + req_idx * MAX_Q
+    tl.store(w_base + 0, 0)
+
+    cur = tl.zeros((), tl.int32)
+    depth = tl.zeros((), tl.int32)
+    pending_depth = tl.full((), -1, tl.int32)
+    pending_rejected_argmax = tl.zeros((), tl.int64)
+    keep_going = True
+
+    for _step in range(MAX_Q):
+        if keep_going:
+            logit_idx = start_idx + cur.to(tl.int64)
+            target_argmax = _compute_global_target_argmax(
+                target_local_max_ptr,
+                target_local_max_stride,
+                target_local_argmax_ptr,
+                target_local_argmax_stride,
+                logit_idx,
+                vocab_num_blocks,
+                PADDED_VOCAB_NUM_BLOCKS,
+            )
+            matched_c = tl.full((), -1, tl.int32)
+            first_child = tl.full((), -1, tl.int32)
+            for c in range(1, MAX_Q):
+                if c <= num_draft_tokens:
+                    if tl.load(p_base + c) == cur:
+                        tok_c = tl.load(draft_sampled_ptr + start_idx + c).to(tl.int64)
+                        if tok_c >= 0:
+                            if first_child < 0:
+                                first_child = c
+                            if tok_c == target_argmax and matched_c < 0:
+                                if (pending_depth < 0) or (c == first_child):
+                                    matched_c = c
+
+            if matched_c >= 0:
+                tl.store(sampled_ptr + req_idx * sampled_stride + depth, target_argmax)
+                if pending_depth >= 0 and (depth - pending_depth == FLY_WINDOW_SIZE):
+                    pending_depth = tl.full((), -1, tl.int32)
+                depth = depth + 1
+                tl.store(w_base + depth, matched_c)
+                cur = matched_c
+            else:
+                if (FLY_WINDOW_SIZE > 0) and (not TREE_NO_FLY):
+                    if pending_depth >= 0:
+                        depth = pending_depth
+                        tl.store(
+                            sampled_ptr + req_idx * sampled_stride + depth,
+                            pending_rejected_argmax,
+                        )
+                        keep_going = False
+                    else:
+                        pos_cur = tl.load(pos_ptr + logit_idx)
+                        entropy = tl.load(fly_entropy_ptr + logit_idx)
+                        strict_start = tl.load(fly_ctrl_ptr + 0)
+                        strict_until = tl.load(fly_ctrl_ptr + 1)
+                        in_strict = (pos_cur >= strict_start) & (pos_cur < strict_until)
+                        fc_has_child = tl.zeros((), tl.int32)
+                        if first_child >= 0:
+                            for gc in range(1, MAX_Q):
+                                if gc <= num_draft_tokens:
+                                    if tl.load(p_base + gc) == first_child:
+                                        if tl.load(draft_sampled_ptr + start_idx + gc) >= 0:
+                                            fc_has_child = 1
+                        want_defer = (
+                            (first_child >= 0)
+                            and (fc_has_child != 0)
+                            and (entropy >= fly_entropy_threshold)
+                        )
+                        if want_defer and (not in_strict):
+                            tok_fc = tl.load(
+                                draft_sampled_ptr + start_idx + first_child.to(tl.int64)
+                            ).to(tl.int64)
+                            target_logit_fc = tl.load(
+                                target_logits_ptr
+                                + logit_idx * target_logits_stride
+                                + tok_fc
+                            ).to(tl.float32)
+                            if target_logit_fc > float("-inf"):
+                                pending_depth = depth
+                                pending_rejected_argmax = target_argmax
+                                tl.store(
+                                    sampled_ptr + req_idx * sampled_stride + depth,
+                                    tok_fc,
+                                )
+                                depth = depth + 1
+                                tl.store(w_base + depth, first_child)
+                                cur = first_child
+                                tl.atomic_add(fly_ctrl_ptr + 17, 1)
+                            else:
+                                tl.store(
+                                    sampled_ptr + req_idx * sampled_stride + depth,
+                                    target_argmax,
+                                )
+                                keep_going = False
+                        else:
+                            if want_defer:
+                                tl.atomic_add(fly_ctrl_ptr + 16, 1)
+                            tl.store(
+                                sampled_ptr + req_idx * sampled_stride + depth,
+                                target_argmax,
+                            )
+                            keep_going = False
+                else:
+                    tl.store(
+                        sampled_ptr + req_idx * sampled_stride + depth,
+                        target_argmax,
+                    )
+                    keep_going = False
+
+    tl.store(rejected_steps_ptr + req_idx, depth)
+    tl.store(win_len_ptr + req_idx, depth + 1)
+    needs_cmp = tl.zeros((), tl.int32)
+    for d in range(1, MAX_Q):
+        if d <= depth:
+            if tl.load(w_base + d) != d:
+                needs_cmp = 1
+    tl.store(needs_compact_ptr + req_idx, needs_cmp)
+
+
+@triton.jit
+def _compact_tree_logits_kernel(
+    logits_ptr,
+    logits_stride,
+    cu_num_logits_ptr,
+    win_path_ptr,
+    win_len_ptr,
+    needs_compact_ptr,
+    vocab_size,
+    MAX_Q: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Compact target_logits rows along winning tree path so downstream logprobs match."""
+    req_idx = tl.program_id(0)
+    if tl.load(needs_compact_ptr + req_idx) == 0:
+        return
+    wlen = tl.load(win_len_ptr + req_idx)
+    if wlen <= 1:
+        return
+    start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
+    v_offs = tl.program_id(1) * BLOCK_V + tl.arange(0, BLOCK_V)
+    mask = v_offs < vocab_size
+    for d in range(1, MAX_Q):
+        if d < wlen:
+            src_tok = tl.load(win_path_ptr + req_idx * MAX_Q + d).to(tl.int64)
+            if src_tok != d and src_tok >= 0:
+                val = tl.load(
+                    logits_ptr + (start_idx + src_tok) * logits_stride + v_offs,
+                    mask=mask,
+                )
+                tl.store(
+                    logits_ptr + (start_idx + d) * logits_stride + v_offs,
+                    val,
+                    mask=mask,
+                )
+
+
+@triton.jit
 def _seeded_resample_argmax(
     residual_logits,
     block,
@@ -1539,6 +1752,58 @@ def rejection_sample(
         FLY_WINDOW_SIZE=fly_window_size,
         num_warps=1,
     )
+
+    if __import__("os").environ.get("E22_DFLASH_TREE", "0") == "1":
+        from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
+            MAX_TREE_Q,
+            get_tree_state,
+            tree_no_fly,
+        )
+
+        _ts = get_tree_state(target_logits.device)
+        _tree_rejection_kernel[(num_reqs,)](
+            sampled,
+            sampled.stride(0),
+            num_sampled,
+            target_logits,
+            target_logits.stride(0),
+            target_local_argmax,
+            target_local_argmax.stride(0),
+            target_local_max,
+            target_local_max.stride(0),
+            draft_sampled,
+            cu_num_logits,
+            idx_mapping,
+            temperature,
+            pos,
+            fly_entropy,
+            fly_entropy_threshold,
+            _get_fly_ctrl_tensor(target_logits.device),
+            _ts.batch_active,
+            _ts.batch_parent,
+            _ts.win_path,
+            _ts.win_len,
+            _ts.needs_compact,
+            vocab_num_blocks,
+            PADDED_VOCAB_NUM_BLOCKS=padded_vocab_num_blocks,
+            FLY_WINDOW_SIZE=fly_window_size,
+            TREE_NO_FLY=tree_no_fly(),
+            MAX_Q=MAX_TREE_Q,
+            num_warps=1,
+        )
+        _compact_tree_logits_kernel[(num_reqs, triton.cdiv(vocab_size, 1024))](
+            target_logits,
+            target_logits.stride(0),
+            cu_num_logits,
+            _ts.win_path,
+            _ts.win_len,
+            _ts.needs_compact,
+            vocab_size,
+            MAX_Q=MAX_TREE_Q,
+            BLOCK_V=1024,
+            num_warps=4,
+        )
+        _ts.clear_batch()
 
     # Resample the rejected/bonus tokens.
     RESAMPLE_BLOCK_SIZE = 1024

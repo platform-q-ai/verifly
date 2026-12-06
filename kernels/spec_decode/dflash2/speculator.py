@@ -114,6 +114,234 @@ def _cache_draft_logits_kernel(
     tl.store(cached_candidate_ptr + cache_base + offsets, token_ids, mask=mask)
 
 
+@triton.jit
+def _tree_build_kernel(
+    scores_ptr,          # [num_reqs, num_steps, top_k, top_k] fp32
+    candidate_ptr,       # [num_reqs, num_steps, top_k] int64
+    req_state_ptr,       # [num_reqs * num_steps] int32
+    temperature_ptr,     # [max_num_reqs] fp32
+    tokens_ptr,          # [max_num_reqs, max_steps] int32/int64
+    tokens_stride_0,
+    conf_ptr,            # [max_num_reqs, max_steps] fp32 (optional)
+    conf_stride_0,
+    req_active_ptr,      # [MAX_TREE_REQS] int32
+    req_parent_ptr,      # [MAX_TREE_REQS, 10] int32
+    req_depth_ptr,       # [MAX_TREE_REQS, 10] int32
+    req_anc_mask_ptr,    # [MAX_TREE_REQS, 10] int32
+    req_lag_ptr,         # [MAX_TREE_REQS, 10, 4] int32
+    inv_tau,             # fp32 = 1.0 / tau
+    p0_max_branch,       # fp32: only branch when max(p0) < p0_max_branch (0.0 disables)
+    num_steps: tl.constexpr,
+    tree_nodes: tl.constexpr,
+    spine_len: tl.constexpr,
+    top_k: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    WRITE_CONF: tl.constexpr,
+    MAX_REQS: tl.constexpr,
+):
+    """1-warp register-only Best-First Q<=10 Tree Builder over DFlash-2's [K, 16, 16] scores.
+
+    Activates for greedy requests (temperature == 0.0) when root top-1 calibrated probability
+    is below `p0_max_branch`; confident or probabilistic requests set `req_active = 0` and
+    retain the full-depth linear chain from `_selector_walk_kernel`.
+    Nodes are emitted in decreasing joint probability P(path) order so parent[j] < j
+    and every prefix 0..M truncated by AdaptiveVerification is a valid optimal subtree.
+    """
+    row = tl.program_id(0)
+    req_state = tl.load(req_state_ptr + row * num_steps)
+    if req_state < 0 or req_state >= MAX_REQS:
+        return
+    temp = tl.load(temperature_ptr + req_state)
+    if (temp > 0.0) or (p0_max_branch <= 0.0):
+        tl.store(req_active_ptr + req_state, 0)
+        return
+
+    # Frontier of 32 slots in registers (1 warp = 32 lanes)
+    f_idx = tl.arange(0, 32)
+    k_offs = tl.arange(0, BLOCK_K)
+    k_mask = k_offs < top_k
+
+    # Seed frontier slots 0..15 with step=0, prev=0 softmax probabilities
+    sc0_base = (row * num_steps * top_k) * top_k
+    sc0 = tl.load(scores_ptr + sc0_base + k_offs, mask=k_mask, other=float("-inf")).to(tl.float32) * inv_tau
+    m0 = tl.max(sc0, axis=0)
+    f_in0 = f_idx < top_k
+    sc0_32 = tl.load(scores_ptr + sc0_base + f_idx, mask=f_in0, other=float("-inf")).to(tl.float32) * inv_tau
+    e0_32 = tl.where(f_in0, tl.exp(sc0_32 - m0), 0.0)
+    p0_sum = tl.maximum(tl.sum(e0_32, axis=0), 1e-12)
+    f_prob = tl.where(f_in0, e0_32 / p0_sum, -1.0)
+
+    # Confidence gate: stay full-depth linear chain on high-confidence steps
+    p0_top1 = tl.max(f_prob, axis=0)
+    if p0_top1 >= p0_max_branch:
+        tl.store(req_active_ptr + req_state, 0)
+        return
+
+    tl.store(req_active_ptr + req_state, 1)
+    # Initialize root node 0: parent=-1, depth=0, anc_mask=1, lag=[0, -1, -2, -3]
+    p_base = req_parent_ptr + req_state * 10
+    d_base = req_depth_ptr + req_state * 10
+    a_base = req_anc_mask_ptr + req_state * 10
+    l_base = req_lag_ptr + req_state * 40
+    tl.store(p_base + 0, -1)
+    tl.store(d_base + 0, 0)
+    tl.store(a_base + 0, 1)
+    tl.store(l_base + 0, 0)
+    tl.store(l_base + 1, -1)
+    tl.store(l_base + 2, -2)
+    tl.store(l_base + 3, -3)
+
+    if spine_len > 0:
+        # Root-First Spine-Preserving Tree:
+        #   node 1 = c1 (top-1 root), node 2 = c2 (top-2 root),
+        #   nodes 3..(spine_len+1) = c1's greedy chain depths 2..spine_len,
+        #   node (spine_len+2)..tree_nodes = c2's greedy chain depths 2..
+        # Preserves deep primary runway for FLy while guaranteeing c2 is verified even under tight AV!
+        c1_cand = tl.argmax(f_prob, axis=0).to(tl.int32)
+        f_no1 = tl.where(f_idx == c1_cand, -1.0, f_prob)
+        c2_cand = tl.argmax(f_no1, axis=0).to(tl.int32)
+
+        # Node 1: c1 (parent=0, depth=1)
+        tok1 = tl.load(candidate_ptr + (row * num_steps + 0) * top_k + c1_cand)
+        tl.store(tokens_ptr + row * tokens_stride_0 + 0, tok1)
+        tl.store(p_base + 1, 0)
+        tl.store(d_base + 1, 1)
+        tl.store(a_base + 1, 1 | (1 << 1))
+        tl.store(l_base + 4 + 0, 1)
+        tl.store(l_base + 4 + 1, 0)
+        tl.store(l_base + 4 + 2, -1)
+        tl.store(l_base + 4 + 3, -2)
+
+        # Node 2: c2 (parent=0, depth=1)
+        tok2 = tl.load(candidate_ptr + (row * num_steps + 0) * top_k + c2_cand)
+        tl.store(tokens_ptr + row * tokens_stride_0 + 1, tok2)
+        tl.store(p_base + 2, 0)
+        tl.store(d_base + 2, 1)
+        tl.store(a_base + 2, 1 | (1 << 2))
+        tl.store(l_base + 8 + 0, 2)
+        tl.store(l_base + 8 + 1, 0)
+        tl.store(l_base + 8 + 2, -1)
+        tl.store(l_base + 8 + 3, -2)
+
+        # Primary spine depths 2..spine_len -> nodes 3..(spine_len+1)
+        prev_c = c1_cand
+        prev_node = tl.full((), 1, tl.int32)
+        for d in range(1, spine_len):
+            n_idx = d + 2
+            if n_idx <= tree_nodes:
+                sc_b = ((row * num_steps + d) * top_k + prev_c) * top_k
+                sc_v = tl.load(scores_ptr + sc_b + k_offs, mask=k_mask, other=float("-inf")).to(tl.float32)
+                nxt_c = tl.argmax(sc_v, axis=0).to(tl.int32)
+                tok_n = tl.load(candidate_ptr + (row * num_steps + d) * top_k + nxt_c)
+                tl.store(tokens_ptr + row * tokens_stride_0 + (n_idx - 1), tok_n)
+                tl.store(p_base + n_idx, prev_node)
+                tl.store(d_base + n_idx, d + 1)
+                p_anc = tl.load(a_base + prev_node)
+                tl.store(a_base + n_idx, p_anc | (1 << n_idx))
+                p_l1 = tl.load(l_base + prev_node * 4 + 1)
+                p_l2 = tl.load(l_base + prev_node * 4 + 2)
+                tl.store(l_base + n_idx * 4 + 0, n_idx)
+                tl.store(l_base + n_idx * 4 + 1, prev_node)
+                tl.store(l_base + n_idx * 4 + 2, p_l1)
+                tl.store(l_base + n_idx * 4 + 3, p_l2)
+                prev_c = nxt_c
+                prev_node = tl.full((), n_idx, tl.int32)
+
+        # Secondary branch continuation -> remaining nodes (spine_len+2)..tree_nodes
+        prev_c2 = c2_cand
+        prev_n2 = tl.full((), 2, tl.int32)
+        for d2 in range(1, tree_nodes - spine_len):
+            n_idx = spine_len + 1 + d2
+            if n_idx <= tree_nodes:
+                sc_b = ((row * num_steps + d2) * top_k + prev_c2) * top_k
+                sc_v = tl.load(scores_ptr + sc_b + k_offs, mask=k_mask, other=float("-inf")).to(tl.float32)
+                nxt_c = tl.argmax(sc_v, axis=0).to(tl.int32)
+                tok_n = tl.load(candidate_ptr + (row * num_steps + d2) * top_k + nxt_c)
+                tl.store(tokens_ptr + row * tokens_stride_0 + (n_idx - 1), tok_n)
+                tl.store(p_base + n_idx, prev_n2)
+                tl.store(d_base + n_idx, d2 + 1)
+                p_anc = tl.load(a_base + prev_n2)
+                tl.store(a_base + n_idx, p_anc | (1 << n_idx))
+                p_l1 = tl.load(l_base + prev_n2 * 4 + 1)
+                p_l2 = tl.load(l_base + prev_n2 * 4 + 2)
+                tl.store(l_base + n_idx * 4 + 0, n_idx)
+                tl.store(l_base + n_idx * 4 + 1, prev_n2)
+                tl.store(l_base + n_idx * 4 + 2, p_l1)
+                tl.store(l_base + n_idx * 4 + 3, p_l2)
+                prev_c2 = nxt_c
+                prev_n2 = tl.full((), n_idx, tl.int32)
+
+        for tail_idx in range(tree_nodes, num_steps):
+            tl.store(tokens_ptr + row * tokens_stride_0 + tail_idx, 0)
+            if WRITE_CONF:
+                tl.store(conf_ptr + row * conf_stride_0 + tail_idx, 0.0)
+        return
+
+    f_depth = tl.zeros([32], dtype=tl.int32)
+    f_parent = tl.zeros([32], dtype=tl.int32)
+    f_cand = f_idx.to(tl.int32)
+
+    prev_best_p = 1.0
+    for node_idx in range(1, tree_nodes + 1):
+        best_p = tl.max(f_prob, axis=0)
+        best_slot = tl.argmax(f_prob, axis=0)
+        sel = f_idx == best_slot
+        b_depth = tl.sum(tl.where(sel, f_depth, 0), axis=0)
+        b_parent = tl.sum(tl.where(sel, f_parent, 0), axis=0)
+        b_cand = tl.sum(tl.where(sel, f_cand, 0), axis=0)
+        f_prob = tl.where(sel, -1.0, f_prob)
+
+        # Store drafted token for this tree node
+        cand_flat = (row * num_steps + b_depth) * top_k + b_cand
+        tok_id = tl.load(candidate_ptr + cand_flat)
+        tl.store(tokens_ptr + row * tokens_stride_0 + (node_idx - 1), tok_id)
+
+        # Store tree metadata for node_idx
+        tl.store(p_base + node_idx, b_parent)
+        tl.store(d_base + node_idx, b_depth + 1)
+        parent_anc = tl.load(a_base + b_parent)
+        tl.store(a_base + node_idx, parent_anc | (1 << node_idx))
+        p_lag1 = tl.load(l_base + b_parent * 4 + 1)
+        p_lag2 = tl.load(l_base + b_parent * 4 + 2)
+        tl.store(l_base + node_idx * 4 + 0, node_idx)
+        tl.store(l_base + node_idx * 4 + 1, b_parent)
+        tl.store(l_base + node_idx * 4 + 2, p_lag1)
+        tl.store(l_base + node_idx * 4 + 3, p_lag2)
+
+        # Write exact marginal survival ratio so AV cumprod == P(path[node_idx])
+        if WRITE_CONF:
+            ratio = tl.minimum(tl.maximum(best_p / tl.maximum(prev_best_p, 1e-6), 1e-4), 1.0)
+            tl.store(conf_ptr + row * conf_stride_0 + (node_idx - 1), ratio)
+        prev_best_p = tl.maximum(best_p, 1e-6)
+
+        # Expand top-3 children of node_idx into frontier if b_depth + 1 < tree_nodes
+        next_depth = b_depth + 1
+        if next_depth < tree_nodes:
+            sc_n_base = ((row * num_steps + next_depth) * top_k + b_cand) * top_k
+            sc_n = tl.load(scores_ptr + sc_n_base + k_offs, mask=k_mask, other=float("-inf")).to(tl.float32) * inv_tau
+            mn = tl.max(sc_n, axis=0)
+            en = tl.where(k_mask, tl.exp(sc_n - mn), 0.0)
+            pn = best_p * (en / tl.maximum(tl.sum(en, axis=0), 1e-12))
+            for _ in tl.static_range(3):
+                cp = tl.max(pn, axis=0)
+                cc = tl.argmax(pn, axis=0).to(tl.int32)
+                pn = tl.where(k_offs == cc, -1.0, pn)
+                min_fp = tl.min(f_prob, axis=0)
+                min_slot = tl.argmin(f_prob, axis=0)
+                if cp > min_fp:
+                    rep = f_idx == min_slot
+                    f_prob = tl.where(rep, cp, f_prob)
+                    f_depth = tl.where(rep, next_depth, f_depth)
+                    f_parent = tl.where(rep, node_idx, f_parent)
+                    f_cand = tl.where(rep, cc, f_cand)
+
+    # Clear tail slots beyond tree_nodes (when num_steps > 9) so AV caps tree at Q <= 10
+    for tail_idx in range(tree_nodes, num_steps):
+        tl.store(tokens_ptr + row * tokens_stride_0 + tail_idx, 0)
+        if WRITE_CONF:
+            tl.store(conf_ptr + row * conf_stride_0 + tail_idx, 0.0)
+
+
 class CandidateSampler:
     """The shared DFlash2/LiLiCorr candidate walk and realized proposal cache."""
 
@@ -260,6 +488,18 @@ class DFlash2Speculator(DFlashSpeculator):
                 float(torch.tanh(graft.alpha).item()),
                 scale,
             )
+        if _e22_os.environ.get("E22_DFLASH_TREE", "0") == "1":
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
+                get_tree_state,
+                tree_tau,
+            )
+            from vllm.logger import init_logger
+
+            get_tree_state(self.device).register_target_model(target_model)
+            init_logger(__name__).warning(
+                "E22_DFLASH_TREE: enabled Q<=10 Best-First Tree Verification (tau=%.2f)",
+                tree_tau(),
+            )
         return model
 
     _speculator_name = "DFlash2"
@@ -327,6 +567,47 @@ class DFlash2Speculator(DFlashSpeculator):
             )
             if k_active < self.num_speculative_steps:
                 self.draft_token_confidence_probs[:num_reqs, k_active:].zero_()
+        if __import__("os").environ.get("E22_DFLASH_TREE", "0") == "1":
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
+                MAX_TREE_Q,
+                get_tree_state,
+                tree_max_bs,
+                tree_p0_max,
+                tree_spine_len,
+                tree_tau,
+            )
+
+            ts = get_tree_state(self.device)
+            write_conf = self.enable_adaptive_verification
+            conf_buf = self.draft_token_confidence_probs if write_conf else self.draft_tokens
+            p0_gate = tree_p0_max() if num_reqs <= tree_max_bs() else 0.0
+            t_nodes = min(k_active, MAX_TREE_Q - 1)
+            s_len = min(tree_spine_len(), max(t_nodes - 1, 0))
+            _tree_build_kernel[(num_reqs,)](
+                scores.contiguous(),
+                candidate_ids.contiguous(),
+                self.sample_idx_mapping,
+                self.temperature,
+                self.draft_tokens,
+                self.draft_tokens.stride(0),
+                conf_buf,
+                conf_buf.stride(0),
+                ts.req_active,
+                ts.req_parent,
+                ts.req_depth,
+                ts.req_anc_mask,
+                ts.req_lag,
+                1.0 / tree_tau(),
+                p0_gate,
+                num_steps=k_active,
+                tree_nodes=t_nodes,
+                spine_len=s_len,
+                top_k=self.top_k,
+                BLOCK_K=triton.next_power_of_2(self.top_k),
+                WRITE_CONF=write_conf,
+                MAX_REQS=ts.max_reqs,
+                num_warps=1,
+            )
 
     def _prepare_candidates(
         self,

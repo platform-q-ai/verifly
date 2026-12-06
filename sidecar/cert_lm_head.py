@@ -832,7 +832,12 @@ def _e22_cert_mark_fly_mismatches_kernel(
     TOP1_IDS, DRAFT_SAMPLED, POS, CU_NUM_LOGITS, FLY_CTRL, T1_CERT_FLY,
     NEEDS_K3, N_NEED_K3, N_CAND_K3,
     NEEDS_C4, N_NEED_C4, N_CAND_C4,
-    NUM_REQS, M, VOCAB, FLY_W: tl.constexpr,
+    BATCH_ACTIVE, BATCH_PARENT,
+    NUM_REQS, M, VOCAB,
+    FLY_W: tl.constexpr,
+    USE_TREE: tl.constexpr = False,
+    TREE_NO_FLY: tl.constexpr = True,
+    MAX_Q: tl.constexpr = 10,
 ):
     """Single-CTA kernel marking ONLY reachable uncertified mismatched draft rows."""
     for r in range(M):
@@ -846,29 +851,81 @@ def _e22_cert_mark_fly_mismatches_kernel(
         s_idx = tl.load(CU_NUM_LOGITS + req)
         e_idx = tl.load(CU_NUM_LOGITS + req + 1)
         n_draft = e_idx - s_idx - 1
-        limit = n_draft - FLY_W
-        pending = -1
-        alive = 1
-        for i in range(limit):
-            if alive != 0:
-                row = s_idx + i
-                draft_tok = tl.load(DRAFT_SAMPLED + row + 1).to(tl.int64)
-                top1_tok = tl.load(TOP1_IDS + row)
-                valid_d = (draft_tok >= 0) & (draft_tok < VOCAB)
-                if not valid_d:
-                    alive = 0
-                elif draft_tok == top1_tok:
-                    if (pending >= 0) and (i - pending == FLY_W):
-                        pending = -1
-                else:
-                    if pending >= 0:
+        t_act = tl.load(BATCH_ACTIVE + req) if USE_TREE else 0
+        if USE_TREE and (t_act != 0) and (n_draft > 0) and (n_draft < MAX_Q):
+            if not TREE_NO_FLY:
+                p_base = BATCH_PARENT + req * MAX_Q
+                cur = tl.zeros((), tl.int32)
+                depth = tl.zeros((), tl.int32)
+                pending = tl.full((), -1, tl.int32)
+                alive = tl.full((), 1, tl.int32)
+                for _step in range(MAX_Q):
+                    if alive != 0:
+                        row = s_idx + cur.to(tl.int64)
+                        top1_tok = tl.load(TOP1_IDS + row)
+                        matched_c = tl.full((), -1, tl.int32)
+                        first_child = tl.full((), -1, tl.int32)
+                        for c in range(1, MAX_Q):
+                            if c <= n_draft:
+                                if tl.load(p_base + c) == cur:
+                                    dtok = tl.load(DRAFT_SAMPLED + s_idx + c).to(tl.int64)
+                                    if (dtok >= 0) and (dtok < VOCAB):
+                                        if first_child < 0:
+                                            first_child = tl.full((), c, tl.int32)
+                                        if (dtok == top1_tok) and (matched_c < 0):
+                                            if (pending < 0) or (c == first_child):
+                                                matched_c = tl.full((), c, tl.int32)
+                        if matched_c >= 0:
+                            if (pending >= 0) and (depth - pending == FLY_W):
+                                pending = tl.full((), -1, tl.int32)
+                            cur = matched_c
+                            depth = depth + 1
+                        else:
+                            if pending >= 0:
+                                alive = tl.zeros((), tl.int32)
+                            else:
+                                fc_has_child = tl.zeros((), tl.int32)
+                                if first_child >= 0:
+                                    for gc in range(1, MAX_Q):
+                                        if gc <= n_draft:
+                                            if tl.load(p_base + gc) == first_child:
+                                                gtok = tl.load(DRAFT_SAMPLED + s_idx + gc).to(tl.int64)
+                                                if (gtok >= 0) and (gtok < VOCAB):
+                                                    fc_has_child = tl.full((), 1, tl.int32)
+                                if (first_child >= 0) and (fc_has_child != 0):
+                                    t1_cert = tl.load(T1_CERT_FLY + row) != 0
+                                    if not t1_cert:
+                                        tl.store(NEEDS_K3 + row, 1)
+                                        total_need += 1
+                                    pending = depth
+                                    cur = first_child
+                                    depth = depth + 1
+                                else:
+                                    alive = tl.zeros((), tl.int32)
+        else:
+            limit = n_draft - FLY_W
+            pending = -1
+            alive = 1
+            for i in range(limit):
+                if alive != 0:
+                    row = s_idx + i
+                    draft_tok = tl.load(DRAFT_SAMPLED + row + 1).to(tl.int64)
+                    top1_tok = tl.load(TOP1_IDS + row)
+                    valid_d = (draft_tok >= 0) & (draft_tok < VOCAB)
+                    if not valid_d:
                         alive = 0
+                    elif draft_tok == top1_tok:
+                        if (pending >= 0) and (i - pending == FLY_W):
+                            pending = -1
                     else:
-                        t1_cert = tl.load(T1_CERT_FLY + row) != 0
-                        if not t1_cert:
-                            tl.store(NEEDS_K3 + row, 1)
-                            total_need += 1
-                        pending = i
+                        if pending >= 0:
+                            alive = 0
+                        else:
+                            t1_cert = tl.load(T1_CERT_FLY + row) != 0
+                            if not t1_cert:
+                                tl.store(NEEDS_K3 + row, 1)
+                                total_need += 1
+                            pending = i
     tl.store(N_NEED_K3, total_need)
 
 
@@ -1179,6 +1236,178 @@ def _e22_cert_greedy_reject_kernel(
         tl.store(SAMPLED + req_idx * SAMPLED_STRIDE + num_draft_tokens, bonus_argmax)
 
     tl.store(NUM_SAMPLED + req_idx, accepted_length + 1)
+
+
+@triton.jit
+def _e22_cert_greedy_tree_reject_kernel(
+    SAMPLED, SAMPLED_STRIDE, NUM_SAMPLED,
+    TOP1_IDS, DRAFT_SAMPLED, POS, CU_NUM_LOGITS,
+    FLY_ENTROPY, FLY_CTRL,
+    BATCH_ACTIVE, BATCH_PARENT, WIN_PATH, WIN_LEN, NEEDS_COMPACT,
+    VOCAB, FLY_ENTROPY_THRESH,
+    FLY_WINDOW_SIZE: tl.constexpr,
+    TRACK_STRICT_SUPPRESSED: tl.constexpr = False,
+    TREE_NO_FLY: tl.constexpr = True,
+    MAX_Q: tl.constexpr = 10,
+):
+    """Exact Q<=10 Tree Verification greedy + windowed Dynamic FLy rejection kernel."""
+    req_idx = tl.program_id(0).to(tl.int64)
+    start_idx = tl.load(CU_NUM_LOGITS + req_idx).to(tl.int64)
+    end_idx = tl.load(CU_NUM_LOGITS + req_idx + 1).to(tl.int64)
+    num_draft_tokens = end_idx - start_idx - 1
+
+    t_act = tl.load(BATCH_ACTIVE + req_idx)
+    if (t_act == 0) or (num_draft_tokens <= 0) or (num_draft_tokens >= MAX_Q):
+        tl.store(NEEDS_COMPACT + req_idx, 0)
+        tl.store(WIN_LEN + req_idx, 0)
+        accepted_length = tl.full((), 0, tl.int64)
+        pending_rejection = tl.full((), -1, tl.int64)
+        rejected_argmax = tl.full((), 0, tl.int64)
+        verifying = True
+        for i in range(num_draft_tokens):
+            if verifying:
+                logit_idx = start_idx + i
+                draft_tok = tl.load(DRAFT_SAMPLED + logit_idx + 1).to(tl.int64)
+                is_valid = (draft_tok >= 0) & (draft_tok < VOCAB)
+                target_argmax = tl.load(TOP1_IDS + logit_idx)
+                accepted = is_valid & (target_argmax == draft_tok)
+                if FLY_WINDOW_SIZE > 0:
+                    if pending_rejection >= 0:
+                        verifying = accepted
+                        if accepted and (i - pending_rejection == FLY_WINDOW_SIZE):
+                            accepted_length = (i + 1).to(tl.int64)
+                            pending_rejection = tl.full((), -1, tl.int64)
+                    elif accepted:
+                        accepted_length = (i + 1).to(tl.int64)
+                    else:
+                        rejected_argmax = target_argmax
+                        entropy = tl.load(FLY_ENTROPY + logit_idx)
+                        pos_v = tl.load(POS + logit_idx)
+                        strict_start = tl.load(FLY_CTRL + 0)
+                        strict_until = tl.load(FLY_CTRL + 1)
+                        in_strict = (pos_v >= strict_start) & (pos_v < strict_until)
+                        want_defer = (
+                            is_valid
+                            and (i + FLY_WINDOW_SIZE < num_draft_tokens)
+                            and (entropy >= FLY_ENTROPY_THRESH)
+                        )
+                        verifying = want_defer and (not in_strict)
+                        if want_defer:
+                            if verifying:
+                                pending_rejection = i.to(tl.int64)
+                                tl.atomic_add(FLY_CTRL + 17, 1)
+                            else:
+                                tl.atomic_add(FLY_CTRL + 16, 1)
+                    tl.store(SAMPLED + req_idx * SAMPLED_STRIDE + i, draft_tok)
+                else:
+                    verifying = accepted
+                    accepted_length += accepted
+                    if TRACK_STRICT_SUPPRESSED and (not accepted) and is_valid:
+                        tl.atomic_add(FLY_CTRL + 16, 1)
+                    tl.store(
+                        SAMPLED + req_idx * SAMPLED_STRIDE + i,
+                        tl.where(accepted, draft_tok, target_argmax),
+                    )
+        if FLY_WINDOW_SIZE > 0 and accepted_length < num_draft_tokens:
+            tl.store(SAMPLED + req_idx * SAMPLED_STRIDE + accepted_length, rejected_argmax)
+        if accepted_length == num_draft_tokens:
+            bonus_argmax = tl.load(TOP1_IDS + start_idx + num_draft_tokens)
+            tl.store(SAMPLED + req_idx * SAMPLED_STRIDE + num_draft_tokens, bonus_argmax)
+        tl.store(NUM_SAMPLED + req_idx, accepted_length + 1)
+        return
+
+    p_base = BATCH_PARENT + req_idx * MAX_Q
+    w_base = WIN_PATH + req_idx * MAX_Q
+    tl.store(w_base + 0, 0)
+
+    cur = tl.zeros((), tl.int32)
+    depth = tl.zeros((), tl.int32)
+    pending_depth = tl.full((), -1, tl.int32)
+    pending_rejected_argmax = tl.zeros((), tl.int64)
+    keep_going = True
+
+    for _step in range(MAX_Q):
+        if keep_going:
+            logit_idx = start_idx + cur.to(tl.int64)
+            target_argmax = tl.load(TOP1_IDS + logit_idx)
+            matched_c = tl.full((), -1, tl.int32)
+            first_child = tl.full((), -1, tl.int32)
+            for c in range(1, MAX_Q):
+                if c <= num_draft_tokens:
+                    if tl.load(p_base + c) == cur:
+                        tok_c = tl.load(DRAFT_SAMPLED + start_idx + c).to(tl.int64)
+                        if (tok_c >= 0) and (tok_c < VOCAB):
+                            if first_child < 0:
+                                first_child = tl.full((), c, tl.int32)
+                            if (tok_c == target_argmax) and (matched_c < 0):
+                                if (pending_depth < 0) or (c == first_child):
+                                    matched_c = tl.full((), c, tl.int32)
+
+            if matched_c >= 0:
+                tl.store(SAMPLED + req_idx * SAMPLED_STRIDE + depth, target_argmax)
+                if (pending_depth >= 0) and (depth - pending_depth == FLY_WINDOW_SIZE):
+                    pending_depth = tl.full((), -1, tl.int32)
+                depth = depth + 1
+                tl.store(w_base + depth, matched_c)
+                cur = matched_c
+            else:
+                if (FLY_WINDOW_SIZE > 0) and (not TREE_NO_FLY):
+                    if pending_depth >= 0:
+                        depth = pending_depth
+                        tl.store(
+                            SAMPLED + req_idx * SAMPLED_STRIDE + depth,
+                            pending_rejected_argmax,
+                        )
+                        keep_going = False
+                    else:
+                        pos_v = tl.load(POS + logit_idx)
+                        entropy = tl.load(FLY_ENTROPY + logit_idx)
+                        strict_start = tl.load(FLY_CTRL + 0)
+                        strict_until = tl.load(FLY_CTRL + 1)
+                        in_strict = (pos_v >= strict_start) & (pos_v < strict_until)
+                        fc_has_child = tl.zeros((), tl.int32)
+                        if first_child >= 0:
+                            for gc in range(1, MAX_Q):
+                                if gc <= num_draft_tokens:
+                                    if tl.load(p_base + gc) == first_child:
+                                        gtok = tl.load(DRAFT_SAMPLED + start_idx + gc).to(tl.int64)
+                                        if (gtok >= 0) and (gtok < VOCAB):
+                                            fc_has_child = tl.full((), 1, tl.int32)
+                        want_defer = (
+                            (first_child >= 0)
+                            and (fc_has_child != 0)
+                            and (entropy >= FLY_ENTROPY_THRESH)
+                        )
+                        if want_defer and (not in_strict):
+                            tok_fc = tl.load(
+                                DRAFT_SAMPLED + start_idx + first_child.to(tl.int64)
+                            ).to(tl.int64)
+                            pending_depth = depth
+                            pending_rejected_argmax = target_argmax
+                            tl.store(SAMPLED + req_idx * SAMPLED_STRIDE + depth, tok_fc)
+                            depth = depth + 1
+                            tl.store(w_base + depth, first_child)
+                            cur = first_child
+                            tl.atomic_add(FLY_CTRL + 17, 1)
+                        else:
+                            if want_defer:
+                                tl.atomic_add(FLY_CTRL + 16, 1)
+                            tl.store(SAMPLED + req_idx * SAMPLED_STRIDE + depth, target_argmax)
+                            keep_going = False
+                else:
+                    if TRACK_STRICT_SUPPRESSED and (first_child >= 0):
+                        tl.atomic_add(FLY_CTRL + 16, 1)
+                    tl.store(SAMPLED + req_idx * SAMPLED_STRIDE + depth, target_argmax)
+                    keep_going = False
+
+    tl.store(NUM_SAMPLED + req_idx, depth + 1)
+    tl.store(WIN_LEN + req_idx, depth + 1)
+    needs_cmp = tl.zeros((), tl.int32)
+    for d in range(1, MAX_Q):
+        if d <= depth:
+            if tl.load(w_base + d) != d:
+                needs_cmp = tl.full((), 1, tl.int32)
+    tl.store(NEEDS_COMPACT + req_idx, needs_cmp)
 
 
 # ---------------------------------------------------------------------------
@@ -1644,12 +1873,33 @@ class CertW4FP8Head:
             if delta_cut is None:
                 delta_cut = _solve_delta_cut(ft_f)
                 self._delta_cache[ft_f] = delta_cut
-            _e22_cert_mark_fly_mismatches_kernel[(1,)](
-                self._top1_ids, draft_sampled, pos, cu_num_logits, ctrl, self._t1_cert_fly,
-                self._needs_k3, self._n_need_k3, self._n_cand_k3,
-                self._needs_c4, self._n_need_c4, self._n_cand_c4,
-                num_reqs, m, self.vocab, FLY_W=fly_window_size, num_warps=1,
-            )
+            use_tree = os.environ.get("E22_DFLASH_TREE", "0") == "1"
+            if use_tree:
+                from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
+                    MAX_TREE_Q,
+                    get_tree_state,
+                    tree_no_fly,
+                )
+
+                _ts_mark = get_tree_state(self.device)
+                _e22_cert_mark_fly_mismatches_kernel[(1,)](
+                    self._top1_ids, draft_sampled, pos, cu_num_logits, ctrl, self._t1_cert_fly,
+                    self._needs_k3, self._n_need_k3, self._n_cand_k3,
+                    self._needs_c4, self._n_need_c4, self._n_cand_c4,
+                    _ts_mark.batch_active, _ts_mark.batch_parent,
+                    num_reqs, m, self.vocab,
+                    FLY_W=fly_window_size, USE_TREE=True, TREE_NO_FLY=tree_no_fly(),
+                    MAX_Q=MAX_TREE_Q, num_warps=1,
+                )
+            else:
+                _e22_cert_mark_fly_mismatches_kernel[(1,)](
+                    self._top1_ids, draft_sampled, pos, cu_num_logits, ctrl, self._t1_cert_fly,
+                    self._needs_k3, self._n_need_k3, self._n_cand_k3,
+                    self._needs_c4, self._n_need_c4, self._n_cand_c4,
+                    cu_num_logits, cu_num_logits,
+                    num_reqs, m, self.vocab,
+                    FLY_W=fly_window_size, USE_TREE=False, num_warps=1,
+                )
             _e22_cert_exact_anchor_k3_from_t1_ids_kernel[(m,)](
                 x, self.codes_fp8, self.scale_fp8, self._t1_top3_ids,
                 self._needs_k3, self._n_need_k3,
@@ -1715,16 +1965,38 @@ class CertW4FP8Head:
                 self._p2_ctas, self._p2_ctas, CHUNK=256, ROUND_BF16=round_bf16, num_warps=4,
             )
 
-        # Stage 5: Exact greedy + windowed Dynamic FLy rejection kernel
-        _e22_cert_greedy_reject_kernel[(num_reqs,)](
-            sampled, sampled.stride(0), num_sampled,
-            self._top1_ids, draft_sampled, pos, cu_num_logits,
-            self._fly_entropy, ctrl,
-            self.vocab, float(fly_entropy_threshold),
-            FLY_WINDOW_SIZE=fly_window_size,
-            TRACK_STRICT_SUPPRESSED=track_strict_suppressed,
-            num_warps=1,
-        )
+        # Stage 5: Exact greedy + windowed Dynamic FLy rejection kernel (linear or Q<=10 Tree)
+        if os.environ.get("E22_DFLASH_TREE", "0") == "1":
+            from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import (
+                MAX_TREE_Q,
+                get_tree_state,
+                tree_no_fly,
+            )
+
+            _ts = get_tree_state(self.device)
+            _e22_cert_greedy_tree_reject_kernel[(num_reqs,)](
+                sampled, sampled.stride(0), num_sampled,
+                self._top1_ids, draft_sampled, pos, cu_num_logits,
+                self._fly_entropy, ctrl,
+                _ts.batch_active, _ts.batch_parent, _ts.win_path, _ts.win_len, _ts.needs_compact,
+                self.vocab, float(fly_entropy_threshold),
+                FLY_WINDOW_SIZE=fly_window_size,
+                TRACK_STRICT_SUPPRESSED=track_strict_suppressed,
+                TREE_NO_FLY=tree_no_fly(),
+                MAX_Q=MAX_TREE_Q,
+                num_warps=1,
+            )
+            _ts.clear_batch()
+        else:
+            _e22_cert_greedy_reject_kernel[(num_reqs,)](
+                sampled, sampled.stride(0), num_sampled,
+                self._top1_ids, draft_sampled, pos, cu_num_logits,
+                self._fly_entropy, ctrl,
+                self.vocab, float(fly_entropy_threshold),
+                FLY_WINDOW_SIZE=fly_window_size,
+                TRACK_STRICT_SUPPRESSED=track_strict_suppressed,
+                num_warps=1,
+            )
 
     def verify_greedy_spec(
         self,
@@ -1754,11 +2026,13 @@ class CertW4FP8Head:
         ctrl = fly_ctrl if fly_ctrl is not None else self._zero_fly_ctrl
         ds_len = draft_sampled.shape[0]
 
+        use_tree = os.environ.get("E22_DFLASH_TREE", "0") == "1"
         if self._use_cudagraph and not torch.cuda.is_current_stream_capturing():
             g_key = (
                 m, ds_len, num_reqs, int(num_speculative_steps), int(fly_window_size),
                 round(float(fly_entropy_threshold), 6), round(float(softcap), 4),
-                bool(round_bf16), bool(track_strict_suppressed), int(ctrl.data_ptr()),
+                bool(round_bf16), bool(track_strict_suppressed), bool(use_tree),
+                int(ctrl.data_ptr()),
                 draft_sampled.dtype, pos.dtype, cu_num_logits.dtype,
             )
             entry = self._verify_graphs.get(g_key)
@@ -1779,8 +2053,14 @@ class CertW4FP8Head:
                 g_cu = cu_num_logits.clone()
                 out_s = torch.empty((num_reqs, num_speculative_steps + 1), dtype=torch.int64, device=self.device)
                 out_n = torch.empty((num_reqs,), dtype=torch.int32, device=self.device)
-                # Preserve ctrl counters across capture (restore after capture, then replay for real output!)
+                # Preserve ctrl & tree batch_active across capture (restore after capture, then replay for real output!)
                 saved_ctrl = ctrl.clone()
+                saved_ba = None
+                _ts_cap = None
+                if use_tree:
+                    from vllm.v1.worker.gpu.spec_decode.dflash2.tree_state import get_tree_state
+                    _ts_cap = get_tree_state(self.device)
+                    saved_ba = _ts_cap.batch_active[:num_reqs].clone()
                 g = torch.cuda.CUDAGraph()
                 torch.cuda.synchronize()
                 with torch.cuda.graph(g):
@@ -1790,6 +2070,8 @@ class CertW4FP8Head:
                         ctrl, softcap, round_bf16, track_strict_suppressed,
                     )
                 ctrl.copy_(saved_ctrl)
+                if saved_ba is not None and _ts_cap is not None:
+                    _ts_cap.batch_active[:num_reqs].copy_(saved_ba)
                 self._verify_graphs[g_key] = (g, g_x, g_draft, g_pos, g_cu, out_s, out_n)
                 g.replay()
                 return out_s.clone(), out_n.clone()
